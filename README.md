@@ -28,6 +28,17 @@ The ZIP contains the full OpenCore EFI. The macOS installer and the Graphics pac
 - The patch supports blanking the display while keeping its link and includes fixes for scaled resolutions. Full system sleep and long wake cycles remain unconfirmed on the current build. The existing lid/hibernation workaround is available separately. [Lid watcher](tools/Install-Lid-Hibernate.command)
 - The EFI retains the Yoga USB map and the Intel AX211 Bluetooth setup. Thunderbolt and AirDrop remain unsupported.
 
+If **Sleep** is greyed out in the Apple menu, run `sudo pmset -a disablesleep 0` in Terminal. If you previously installed the lid/hibernation workaround, stop it and prevent it from restarting before changing the setting. The workaround also sets `hibernatemode 25`. Use `hibernatemode 0` if you want to try sleep in RAM.
+
+```sh
+sudo launchctl disable system/local.lid-hibernate
+sudo launchctl bootout system/local.lid-hibernate
+sudo pmset -a disablesleep 0
+sudo pmset -a hibernatemode 0
+```
+
+If `bootout` reports the service is already unloaded, continue with the `pmset` commands.
+
 ## Future WhateverXe updates
 
 GitHub Actions checks weekly for a new published WhateverXe release. To check immediately, open **Build a WhateverXe update** and select **Run workflow**. If the upstream release supports the same Graphics package and the Yoga patches apply and compile, the run provides a full EFI under **Artifacts**. Candidates need a laptop boot before promoting them to stable. [Build a WhateverXe update](https://github.com/palermostest25/lenovo-yoga-slim-6-14irh8-hackintosh/actions/workflows/graphics-candidates.yml)

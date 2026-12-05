@@ -1,0 +1,32 @@
+name: Publish the confirmed Yoga EFI
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: New release tag, such as v0.8.7-yoga.1
+        type: string
+        required: true
+      title:
+        description: Release title
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Package the full EFI from main
+        run: python3 oc-drop/package.py --output dist/Yoga-EFI.zip
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_TITLE: ${{ inputs.title }}
+        run: |
+          gh release create --target "$GITHUB_SHA" --latest --title "$RELEASE_TITLE" \
+            --notes-file oc-drop/release-notes.md -- "$RELEASE_TAG" dist/Yoga-EFI.zip
