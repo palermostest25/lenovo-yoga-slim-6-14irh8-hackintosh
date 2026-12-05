@@ -1,0 +1,473 @@
+From 989b756d0f0d7a0198754dc3dfc22631573e67de Mon Sep 17 00:00:00 2001
+From: nickk19 <nikko8204@gmail.com>
+Date: Sun, 15 Nov 2026 14:35:21 +0000
+Subject: [PATCH 8/9] Display13 eDP: keep the firmware's own link rate and
+ depth (-wex-edp-keep)
+
+-wex-edp-keep showed the donor the panel capped at HBR and 8 bpc, the
+link the IdeaPad Slim 5 14IAH8's firmware runs. A firmware that runs its
+panel at another rate or depth leaves a link the donor's mode set does
+not match, and the link is not kept.
+
+WEX now reads the format the firmware runs: its depth from the
+transcoder that drives the panel's DDI at the boot handoff
+(TRANS_DDI_FUNC_CTL bits 22:20), its rate from the panel's link settings
+at the donor's first read of the panel. The firmware, like Linux, selects
+an eDP 1.4 rate with LINK_RATE_SET, an index into SUPPORTED_LINK_RATES;
+the ATNA40CT01 is left with LINK_BW_SET 0x14 next to LINK_RATE_SET 3 and
+runs at 2.7 Gbps. With -wex-edp-keep the donor sees the rates the panel
+lists capped at that rate, and the depth of its EDID and of its mode
+capped at that depth; HBR and 8 bpc when the firmware's are not known.
+Without the switch the donor keeps its own rate and depth.
+
+WEXEDPFirmwareLink records what was read and what the donor is shown.
+tests/display13_edp_link.cpp, display13_edp_keep, display13_edp_keep_route
+and tgl_panel_depth_route cover it.
+---
+ WhateverXe/kern_display13_edp_keep.hpp     | 32 ++++++-----
+ WhateverXe/kern_display13_edp_link.hpp     | 66 ++++++++++++++++++++++
+ WhateverXe/kern_xe.cpp                     | 47 +++++++++++++--
+ WhateverXe/kern_xe.hpp                     |  2 +
+ tests/display13_edp_keep.cpp               | 15 ++++-
+ tests/display13_edp_keep_route_fixture.cpp | 39 +++++++++++++
+ tests/display13_edp_link.cpp               | 25 ++++++++
+ tests/display13_tiling.py                  |  6 ++
+ tests/tgl_panel_depth_route.py             | 14 ++++-
+ 9 files changed, 222 insertions(+), 24 deletions(-)
+
+diff --git a/WhateverXe/kern_display13_edp_keep.hpp b/WhateverXe/kern_display13_edp_keep.hpp
+index e9a612b..4941642 100644
+--- a/WhateverXe/kern_display13_edp_keep.hpp
++++ b/WhateverXe/kern_display13_edp_keep.hpp
+@@ -84,34 +84,38 @@ inline bool sinkTrained(const uint8_t *status,uint32_t lanes) {
+  return status[2]&1;
+ }
+ // The panel's receiver caps as the donor's getDPCDInfo and link setup read
+-// them, capped at HBR: MAX_LINK_RATE in the receiver caps (0x001) and the
+-// extended caps (0x2201), the eDP 1.4 SUPPORTED_LINK_RATES table (0x010, 200 kHz
+-// units, ascending, 0 ends it; getDPCDInfo prefers its highest entry over
++// them, capped at a LINK_BW_SET code (the firmware's rate; HBR, 0x0A, for the
++// kept link): MAX_LINK_RATE in the receiver caps (0x001) and the extended caps
++// (0x2201), the eDP 1.4 SUPPORTED_LINK_RATES table (0x010, 200 kHz units,
++// ascending, 0 ends it; getDPCDInfo prefers its highest entry over
+ // MAX_LINK_RATE) and the LINK_BW_SET the donor reads back and reuses (0x100).
+ // At HBR setupOptimalLaneCount gives a 1920x1200@60 8 bpc mode the firmware's
+ // two lanes (one at HBR2). Nothing is written to the sink.
+-inline void capLinkCaps(uint32_t address,uint8_t *data,uint32_t length) {
+- if(!data || !length)return;
++inline void capLinkCaps(uint32_t address,uint8_t *data,uint32_t length,uint8_t bw=0x0A) {
++ if(!data || !length || !bw)return;
+  const auto at=[&](uint32_t reg)->uint8_t *{return reg>=address && reg-address<length ? data+(reg-address) : nullptr;};
+  const uint32_t rates[]={0x001U,0x2201U,0x100U};
+- for(const auto reg:rates)if(auto b=at(reg); b && *b>0x0AU)*b=0x0A;
++ for(const auto reg:rates)if(auto b=at(reg); b && *b>bw)*b=bw;
+  for(uint32_t i=0;i<8;++i) {
+   auto lo=at(0x10+2*i),hi=at(0x11+2*i);
+-  if(lo && hi && uint32_t(*lo|(*hi<<8))>13500U)*lo=*hi=0;
++  if(lo && hi && uint32_t(*lo|(*hi<<8))>1350U*bw)*lo=*hi=0;
+  }
+ }
+ // The panel EDID's DisplayPort color depth (EDID 1.4 video input definition,
+-// bits 6:4) reported as 8 bits per component when it says more, with the
+-// checksum fixed, so AGDC policy, mode validation and the mode set agree on the
+-// firmware's depth. Anything but a digital EDID 1.4 base block is unchanged.
+-inline bool edid8bpc(uint8_t *edid) {
++// bits 6:4) reported as the firmware's bits per component (6 to 12) when it
++// says more, with the checksum fixed, so AGDC policy, mode validation and the
++// mode set agree on the firmware's depth. Anything but a digital EDID 1.4
++// base block is unchanged.
++inline bool edidDepth(uint8_t *edid,uint32_t bpc) {
+  static const uint8_t header[]={0,255,255,255,255,255,255,0};
+- if(!edid || __builtin_memcmp(edid,header,sizeof(header)) || edid[18]!=1 || edid[19]<4 ||
+-    !(edid[20]&0x80) || ((edid[20]>>4)&7)<=2)return false;
+- edid[20]=uint8_t((edid[20]&0x8F)|0x20);
++ const uint32_t code=bpc>=6 && bpc<=12 && !(bpc&1) ? bpc/2-2 : 0;
++ if(!code || !edid || __builtin_memcmp(edid,header,sizeof(header)) || edid[18]!=1 || edid[19]<4 ||
++    !(edid[20]&0x80) || ((edid[20]>>4)&7)<=code)return false;
++ edid[20]=uint8_t((edid[20]&0x8F)|(code<<4));
+  uint32_t sum=0;for(unsigned i=0;i<127;++i)sum+=edid[i];
+  edid[127]=uint8_t(-sum);
+  return true;
+ }
++inline bool edid8bpc(uint8_t *edid) {return edidDepth(edid,8);}
+ }
+ #endif
+diff --git a/WhateverXe/kern_display13_edp_link.hpp b/WhateverXe/kern_display13_edp_link.hpp
+index 1bfc5ef..9d03a18 100644
+--- a/WhateverXe/kern_display13_edp_link.hpp
++++ b/WhateverXe/kern_display13_edp_link.hpp
+@@ -64,6 +64,23 @@
+ // and later), and clears it otherwise (intel_dp_aux_fill_hdr_tcon_params).
+ // WEX sets 0x344 after the panel trains as Linux does. The ATNA40CT01 offers
+ // it and powers up with 0x344 = 0x90; the GOP leaves 0x10.
++//
++// Link rate and depth with -wex-edp-keep. The donor trains the panel at the
++// fastest rate it lists and at the depth of its EDID (the ATNA40CT01 at
++// 5.4 Gbps and 10 bpc); a kept link must be the one the firmware runs (the
++// ATNA40CT01 at 2.7 Gbps and 8 bpc). With -wex-edp-keep WEX shows the donor
++// the panel as the firmware runs it: the rates it lists capped at the
++// firmware's (Display13EDPKeep::capLinkCaps) and the depth of its EDID and
++// mode at the firmware's; HBR and 8 bpc when the firmware's are not known.
++// Without it the donor keeps its own rate and depth.
++// The firmware, like Linux, selects an eDP 1.4 panel's rate with
++// LINK_RATE_SET (0x115), an index into SUPPORTED_LINK_RATES (0x010, eight
++// little-endian entries in 200 kHz units, ascending, 0 ends the list); the
++// donor only writes LINK_BW_SET (0x100). The ATNA40CT01 follows LINK_RATE_SET:
++// the firmware leaves LINK_BW_SET 0x14 next to LINK_RATE_SET 3 and the link
++// runs at 2.7 Gbps (DPLL0 at 1350 MHz). The firmware's depth is the one its
++// transcoder sends to the panel's DDI (TRANS_DDI_FUNC_CTL) at the boot
++// handoff.
+ #ifndef kern_display13_edp_link_hpp
+ #define kern_display13_edp_link_hpp
+ #include <stdint.h>
+@@ -221,5 +238,54 @@ template<class Read,class Delay> uint32_t waitBufferActive(Read read,Delay delay
+         delay(BufferPollUs);waited+=BufferPollUs;
+     }
+ }
++
++// The firmware's link format on the panel, as -wex-edp-keep shows it to the donor.
++constexpr uint32_t SupportedLinkRates=0x010, RateEntries=8, LinkRateSet=0x115;
++constexpr uint32_t BWUnit=1350; // One LINK_BW_SET step, 0.27 Gbps, in the table's 200 kHz units.
++struct Firmware {
++    uint32_t depth {};          // Bits per component the firmware sends, 0 unknown.
++    uint32_t func {UINT32_MAX}; // Its TRANS_DDI_FUNC_CTL at the boot handoff.
++    uint32_t rate {};           // The rate it runs, in 200 kHz units, 0 unknown.
++    uint8_t bw {};              // That rate as a LINK_BW_SET code, 0 if the donor has none.
++    uint8_t linkBW {}, rateSet {}; // LINK_BW_SET and LINK_RATE_SET as the firmware left them.
++    bool read {};               // The panel's link settings were read (once, at the donor's first read).
++};
++inline bool standardBW(uint32_t code) {return code==0x06 || code==0x0A || code==0x14 || code==0x1E;}
++// The rate the firmware runs the panel at, in 200 kHz units, 0 if unknown.
++// A valid index into the panel's table is the rate select method when
++// LINK_BW_SET is 0 and, when it is not, a later choice than a stale
++// LINK_BW_SET; index 0 next to a LINK_BW_SET is that LINK_BW_SET's rate. A
++// table that does not ascend is no table.
++inline uint32_t firmwareRate(const uint8_t *table,uint8_t linkBW,uint8_t rateSet) {
++    if(table && (rateSet || !linkBW)) {
++        uint32_t entries=0,previous=0;
++        for(;entries<RateEntries;++entries) {
++            const uint32_t rate=table[2*entries]|(uint32_t(table[2*entries+1])<<8);
++            if(!rate)break;
++            if(rate<=previous) {entries=0;break;}
++            previous=rate;
++        }
++        if(rateSet<entries)return table[2*rateSet]|(uint32_t(table[2*rateSet+1])<<8);
++        if(!linkBW)return 0;
++    }
++    return standardBW(linkBW) ? linkBW*BWUnit : 0;
++}
++// That rate as a LINK_BW_SET code; 0 when the donor cannot set it.
++inline uint8_t firmwareBW(uint32_t rate) {
++    return rate && !(rate%BWUnit) && standardBW(rate/BWUnit) ? uint8_t(rate/BWUnit) : 0;
++}
++// The depth a transcoder sends to the panel's DDI: enabled, that DDI's port
++// select (bits 30:27, DDI + 1), DisplayPort SST (bits 26:24 = 2), bits per
++// component from bits 22:20. 0 when the transcoder does not drive it so.
++inline uint32_t firmwareDepth(uint32_t func,uint32_t ddi) {
++    static constexpr uint32_t bpc[8]={8,10,6,12,0,0,0,0};
++    if(func==UINT32_MAX || !(func&0x80000000U) || ((func>>27)&0xF)!=ddi+1 || ((func>>24)&7)!=2)return 0;
++    return bpc[(func>>20)&7];
++}
++// The format WEX shows the donor: with -wex-edp-keep the firmware's rate and
++// depth when both are known, HBR and 8 bpc otherwise; without it the panel's
++// own (0).
++inline uint8_t viewBW(const Firmware &f,bool keep) {return !keep ? 0 : f.bw && f.depth ? f.bw : 0x0A;}
++inline uint32_t viewDepth(const Firmware &f,bool keep) {return !keep ? 0 : f.bw && f.depth ? f.depth : 8;}
+ }
+ #endif
+diff --git a/WhateverXe/kern_xe.cpp b/WhateverXe/kern_xe.cpp
+index 3bd4570..b31ed6b 100644
+--- a/WhateverXe/kern_xe.cpp
++++ b/WhateverXe/kern_xe.cpp
+@@ -7782,6 +7782,17 @@ static uint32_t display13EDPBacklightLast[6]={UINT32_MAX,UINT32_MAX,0,UINT32_MAX
+ // Intel's OUI written to the panel: count and last result; donor source
+ // identifications kept off the panel.
+ static uint32_t display13EDPOUIWrites=0,display13EDPOUILast=UINT32_MAX,display13EDPOUIReplaced=0;
++// The panel link format the firmware runs (kern_display13_edp_link.hpp): its
++// depth from the boot handoff, its rate from the panel's link settings at the
++// donor's first read of the panel. WEXEDPFirmwareLink: version 1, depth, rate
++// (200 kHz units), LINK_BW_SET code, LINK_BW_SET and LINK_RATE_SET read,
++// settings read, TRANS_DDI_FUNC_CTL, the rate and depth the donor is shown.
++static Display13EDPLink::Firmware display13EDPFirmware;
++static void display13EDPFirmwarePublish(bool keep) {
++ namespace L=Display13EDPLink;const auto &f=display13EDPFirmware;
++ uint32_t record[10]={1,f.depth,f.rate,f.bw,f.linkBW,f.rateSet,f.read,f.func,L::viewBW(f,keep),L::viewDepth(f,keep)};
++ IORegistryEntry::getRegistryRoot()->setProperty("WEXEDPFirmwareLink",record,sizeof(record));
++}
+ static void display13EDPBacklightPublish() {
+  const auto &b=display13EDPBacklight;const auto *l=display13EDPBacklightLast;
+  uint32_t record[17]={2,b.known,b.firmwareAux,b.firmwareOUI,b.firmwareControl,b.firmwareNits,b.lastNits,
+@@ -7795,6 +7806,20 @@ static void display13EDPLinkPublish() {
+   o.holds,o.joined,o.delivered,o.replaced,display13EDPOrderLast[0],display13EDPOrderLast[1],display13EDPOrderLast[2]};
+  IORegistryEntry::getRegistryRoot()->setProperty("WEXEDPLink",record,sizeof(record));
+ }
++// The panel's link settings as the firmware left them, read once at the
++// donor's first read of the panel, before any of its link setup.
++void XE::display13EDPFirmwareRead(void *port) {
++ namespace L=Display13EDPLink;auto &f=display13EDPFirmware;
++ const auto read=FunctionCast(wrapDisplay13ReadAUX,callbackXE->orgDisplay13ReadAUX);
++ uint8_t table[2*L::RateEntries]={},bw=0,set=0;
++ if(!read(port,L::SupportedLinkRates,table,sizeof(table)) && !read(port,L::LinkBWSet,&bw,1) &&
++    !read(port,L::LinkRateSet,&set,1)) {
++  f.linkBW=bw;f.rateSet=set;f.rate=L::firmwareRate(table,bw,set);f.bw=L::firmwareBW(f.rate);
++ }
++ display13EDPFirmwarePublish(display13EDPKeepActive());
++}
++// The depth the donor is shown on the panel, 0 for the panel's own.
++uint32_t XE::display13EDPDepth() {return Display13EDPLink::viewDepth(display13EDPFirmware,display13EDPKeepActive());}
+ // Intel's OUI on the panel, written only when the panel does not have it
+ // (intel_dp_init_source_oui). Returns the result of the read, or of the write.
+ uint32_t XE::display13EDPIntelOUI(void *port) {
+@@ -7821,12 +7846,16 @@ uint32_t XE::wrapDisplay13ReadAUX(void *port,uint32_t address,void *data,uint32_
+  IOLockLock(c.lock);const bool complete=display13AUXReady(port,false);
+  const auto ddi=complete ? Display13FBMemory::field<uint32_t>(port,0x120) : UINT32_MAX;
+  const bool panel=ddi<2 && (callbackXE->adlnOutputWiring.panel&(1U<<ddi));IOLockUnlock(c.lock);
++ if(!r && complete && panel && !__atomic_exchange_n(&display13EDPFirmware.read,true,__ATOMIC_ACQ_REL))
++  display13EDPFirmwareRead(port);
+  if(!r && complete && panel) {
+   const auto before=display13EDPLink.assrHidden+display13EDPLink.intervalMasked+display13EDPLink.tps4Hidden;
+   L::view(display13EDPLink,address,static_cast<uint8_t *>(data),length);
+   if(display13EDPLink.assrHidden+display13EDPLink.intervalMasked+display13EDPLink.tps4Hidden!=before)display13EDPLinkPublish();
+  }
+- if(!r && complete && panel && display13EDPKeepActive())Display13EDPKeep::capLinkCaps(address,static_cast<uint8_t *>(data),length);
++ // With -wex-edp-keep, the panel's rates as the firmware runs it.
++ if(!r && complete && panel)
++  Display13EDPKeep::capLinkCaps(address,static_cast<uint8_t *>(data),length,L::viewBW(display13EDPFirmware,display13EDPKeepActive()));
+  if(!r && complete && panel)L::level(display13EDPBacklight,address,static_cast<const uint8_t *>(data),length);
+  // The firmware's brightness over AUX, while the panel still has it: at the
+  // donor's first read of the receiver caps.
+@@ -9034,9 +9063,9 @@ uint32_t XE::wrapAlderLakeNPortDDC(OSObject *port,uint32_t block,uint8_t *data,b
+     uint64_t r[8] {1,block,force,0,0,config ? config[0] : 9};
+     auto root=IORegistryEntry::getRegistryRoot();if(selected)root->setProperty("N97FBPortDDCEntry",r,sizeof(r));
+     const auto result=FunctionCast(wrapAlderLakeNPortDDC,callbackXE->orgAlderLakeNPortDDC)(port,block,data,force);r[3]=result;
+-    // -wex-edp-keep: the panel EDID's depth as the firmware runs it (8 bpc).
+-    if(!result && block==1 && selected && config && config[0]<2 &&
+-       (callbackXE->adlnOutputWiring.panel&(1U<<config[0])) && display13EDPKeepActive())Display13EDPKeep::edid8bpc(data);
++    // With -wex-edp-keep, the panel EDID's depth as the firmware runs it (kern_display13_edp_link.hpp).
++    if(!result && block==1 && selected && config && config[0]<2 && (callbackXE->adlnOutputWiring.panel&(1U<<config[0])))
++        Display13EDPKeep::edidDepth(data,display13EDPDepth());
+     cachePanelDepth(port,block,data,result);
+     if(selected) {
+         if(!result && data && (block==1 || block==2)) {
+@@ -9075,6 +9104,11 @@ bool XE::prepareDisplay13BootScanout(IOPCIDevice *pci) {
+         boot.status==AlderLakeN::ReadoutStatus::Complete,boot.poweredPipes,boot.activePipes,trans,true);
+     if(!display13PortReady(ddi,true)) {map->release();return false;}
+     const bool dp=(adlnOutputWiring.links()&(1U<<ddi))!=0;
++    // The depth the firmware sends to the panel, before the donor's mode set.
++    if(ddi<2 && (adlnOutputWiring.panel&(1U<<ddi))) {
++        display13EDPFirmware.func=trans;display13EDPFirmware.depth=Display13EDPLink::firmwareDepth(trans,ddi);
++        display13EDPFirmwarePublish(display13EDPKeepActive());
++    }
+     auto tc=Display13TC::Boot::capture(io,mapped && ddi>=3,ddi,0,dp);
+     if(ddi>=3 && ddi<7)pci->setProperty("WEXDisplay13TCBoot",&tc,sizeof(tc));
+     auto result=Display13Boot::prepareLinear(io,boot,mapped,ddi,xelpMemory,ddi>=3?&tc:nullptr,
+@@ -19412,8 +19446,9 @@ void XE::wrapTGLModeTiming(void *controller,void *fb,void *timing) {
+  IOSimpleLockLock(tglAUXLock);
+  auto maximum=tglPanelDepthCache[ddi].port==port ? tglPanelDepthCache[ddi].maximum : 0;
+  IOSimpleLockUnlock(tglAUXLock);
+- // -wex-edp-keep: the mode set requests the firmware's 8 bpc on the panel.
+- if(display13EDPKeepActive() && (callbackXE->adlnOutputWiring.panel&(1U<<ddi)) && (!maximum || maximum>8))maximum=8;
++ // With -wex-edp-keep, the mode set requests the firmware's depth on the panel (kern_display13_edp_link.hpp).
++ const auto firmware=(callbackXE->adlnOutputWiring.panel&(1U<<ddi)) ? display13EDPDepth() : 0;
++ if(firmware && (!maximum || maximum>firmware))maximum=firmware;
+  const auto encoding=*reinterpret_cast<uint16_t *>(t+0x88);
+  auto &depth=*reinterpret_cast<uint16_t *>(t+0x8A);
+  const auto before=depth;
+diff --git a/WhateverXe/kern_xe.hpp b/WhateverXe/kern_xe.hpp
+index 6638525..5c61dc3 100644
+--- a/WhateverXe/kern_xe.hpp
++++ b/WhateverXe/kern_xe.hpp
+@@ -234,6 +234,8 @@ private:
+  static uint32_t wrapDisplay13WriteAUX(void *port,uint32_t address,void *data,uint32_t length);
+  static void display13EDPTrained(void *port);
+  static uint32_t display13EDPIntelOUI(void *port);
++ static void display13EDPFirmwareRead(void *port);
++ static uint32_t display13EDPDepth();
+  static uint32_t wrapDisplay13I2CAUX(void *port,uint32_t command,uint32_t *packet,uint32_t length,uint8_t flag);
+  static uint32_t wrapDisplay13RunAUX(void *port,uint32_t command,uint32_t *packet,uint32_t length,bool flag);
+  mach_vm_address_t orgDisplay13TrainingPattern {},orgDisplay13SignalLevels {};
+diff --git a/tests/display13_edp_keep.cpp b/tests/display13_edp_keep.cpp
+index ad3544f..b3f6784 100644
+--- a/tests/display13_edp_keep.cpp
++++ b/tests/display13_edp_keep.cpp
+@@ -118,7 +118,13 @@ int main() {
+      // A read that only partly covers a field caps what it covers.
+      uint8_t low[1]={0x60};capLinkCaps(0x1A,low,1);assert(low[0]==0x60);
+      uint8_t pair[2]={0x60,0x54};capLinkCaps(0x1A,pair,2);assert(!pair[0] && !pair[1]);
+-     capLinkCaps(0,nullptr,16);}
++     capLinkCaps(0,nullptr,16);
++     // Capped at the firmware's rate: HBR2 leaves the panel's own caps, 0 caps nothing.
++     uint8_t caps2[2]={0x14,0x14};capLinkCaps(0,caps2,2,0x14);assert(caps2[1]==0x14);
++     uint8_t rates2[16]={0xa4,0x1f,0x30,0x2a,0x76,0x2f,0xbc,0x34,0x48,0x3f,0x60,0x54,0x78,0x69,0,0};
++     capLinkCaps(0x10,rates2,16,0x14);assert(rates2[12]==0x78 && rates2[13]==0x69);
++     capLinkCaps(0x10,rates2,16,0x06);assert(rates2[0]==0xa4 && !rates2[2] && !rates2[3]);
++     uint8_t bw2[1]={0x14};capLinkCaps(0x100,bw2,1,0);assert(bw2[0]==0x14);}
+     // EDID 1.4 DisplayPort 10 bpc -> 8 bpc with a valid checksum; 8 bpc, 6 bpc,
+     // analog or non-EDID data unchanged.
+     {uint8_t edid[128]={0,255,255,255,255,255,255,0};edid[18]=1;edid[19]=4;edid[20]=0xB5;
+@@ -128,6 +134,11 @@ int main() {
+      edid[20]=0x95;assert(!edid8bpc(edid) && edid[20]==0x95);
+      edid[20]=0x35;assert(!edid8bpc(edid));
+      edid[19]=3;edid[20]=0xB5;assert(!edid8bpc(edid));edid[19]=4;
+-     edid[0]=1;assert(!edid8bpc(edid));assert(!edid8bpc(nullptr));}
++     edid[0]=1;assert(!edid8bpc(edid));assert(!edid8bpc(nullptr));edid[0]=0;
++     // Any firmware depth from 6 to 12 bpc, only downwards.
++     edid[20]=0xC5;sum=0;for(unsigned i=0;i<127;++i)sum+=edid[i];edid[127]=uint8_t(-sum);
++     assert(edidDepth(edid,10) && edid[20]==0xB5);sum=0;for(unsigned i=0;i<128;++i)sum+=edid[i];assert(!(sum&255));
++     assert(!edidDepth(edid,12) && !edidDepth(edid,10) && edidDepth(edid,6) && edid[20]==0x95);
++     assert(!edidDepth(edid,0) && !edidDepth(edid,7) && !edidDepth(edid,14) && edid[20]==0x95);}
+     printf("PASS Display13 eDP keep: firmware link kept only for the same active image and link format\n");
+ }
+diff --git a/tests/display13_edp_keep_route_fixture.cpp b/tests/display13_edp_keep_route_fixture.cpp
+index 63b1e88..f81bbb4 100644
+--- a/tests/display13_edp_keep_route_fixture.cpp
++++ b/tests/display13_edp_keep_route_fixture.cpp
+@@ -48,6 +48,7 @@ void edpSetup(Fixture &f,Map &map,bool panel=true){
+  display13EDPOrder={};display13EDPOrderLast[0]=display13EDPOrderLast[1]=0;display13EDPOrderLast[2]=UINT32_MAX;
+  testOnDelay()=nullptr;testDelayedUs()=0;
+  display13EDPBacklight={};display13EDPBacklightRestores=0;display13EDPOUIWrites=display13EDPOUIReplaced=0;
++ display13EDPFirmware={};
+ }
+ // getDPCDInfo and the link setup read the receiver caps, the extended caps,
+ // the rate table and the LINK_BW_SET they reuse. Under -wex-edp-keep every view
+@@ -70,6 +71,43 @@ void capsScenarios(bool keep,bool hook=true){
+  assert(sink.dpcd[0x1]==0x14 && sink.dpcd[0x100]==0x14 && sink.dpcd[0xD]==0x09 && sink.dpcd[3]==0xc1);
+  assert(objectRefs.empty());
+ }
++// The firmware's link format (kern_display13_edp_link.hpp). With its depth
++// from the boot handoff (TRANS_DDI_FUNC_CTL 0x8A010102: 8 bpc on DDI A) and
++// its rate from the panel's link settings at the donor's first read
++// (LINK_RATE_SET 3: 2.7 Gbps), -wex-edp-keep caps every view of the rates at
++// HBR; at the firmware's HBR2 the caps are the panel's; a rate or depth not
++// known leaves -wex-edp-keep's HBR. Without -wex-edp-keep the donor sees the
++// panel's own caps; the firmware's format is still read and published.
++void firmwareScenarios(bool keep){
++ const auto record=[](){auto &d=IORegistryEntry::getRegistryRoot()->data;auto i=d.find("WEXEDPFirmwareLink");
++  std::vector<uint32_t> r;if(i!=d.end()){r.resize(i->second.size()/4);memcpy(r.data(),i->second.data(),r.size()*4);}return r;};
++ const auto read=[](void *port,uint8_t *caps,uint8_t *rates,uint8_t *bw){
++  return !XE::wrapDisplay13ReadAUX(port,0,caps,16) && !XE::wrapDisplay13ReadAUX(port,0x10,rates,16) &&
++         !XE::wrapDisplay13ReadAUX(port,0x100,bw,2);};
++ uint8_t caps[16],rates[16],bw[2];
++ {Fixture f(0,0,0);Map map;edpSetup(f,map);state.orgDisplay13RegsNeedUpdate=1;display13EDPFirmware.func=0x8A010102;display13EDPFirmware.depth=8;
++  assert(read(f.port,caps,rates,bw) && caps[1]==(keep?0x0A:0x14) && bw[0]==(keep?0x0A:0x14) && bw[1]==0x82);
++  for(unsigned i=0;i<16;++i)assert(rates[i]==(keep && i>=8 ? 0 : sink.dpcd[0x10+i]));
++  assert((record()==std::vector<uint32_t>{1,8,13500,0x0A,0x14,3,1,0x8A010102,keep?0x0Au:0u,keep?8u:0u}));
++  // Read once: a later LINK_RATE_SET does not change the firmware's rate.
++  sink.dpcd[0x115]=6;assert(read(f.port,caps,rates,bw) && caps[1]==(keep?0x0A:0x14) && record()[2]==13500);
++  // The panel itself is not written.
++  assert(sink.dpcd[1]==0x14 && sink.dpcd[0x100]==0x14 && sinkWrites.log.empty());}
++ {Fixture f(0,0,0);Map map;edpSetup(f,map);state.orgDisplay13RegsNeedUpdate=1;sink.dpcd[0x115]=6;display13EDPFirmware.func=0x8A110102;display13EDPFirmware.depth=10;
++  assert(read(f.port,caps,rates,bw) && caps[1]==0x14 && bw[0]==0x14 && rates[12]==0x78 && rates[13]==0x69);
++  assert((record()==std::vector<uint32_t>{1,10,27000,0x14,0x14,6,1,0x8A110102,keep?0x14u:0u,keep?10u:0u}));}
++ // A link setting the panel does not return, or no depth: no firmware view.
++ {Fixture f(0,0,0);Map map;edpSetup(f,map);state.orgDisplay13RegsNeedUpdate=1;sink.failingRead=0x115;display13EDPFirmware.depth=8;
++  uint8_t c[16];assert(!XE::wrapDisplay13ReadAUX(f.port,0,c,16) && c[1]==(keep?0x0A:0x14));
++  const auto r=record();assert(r.size()==10 && r[1]==8 && !r[2] && !r[3] && r[6]==1 && r[8]==(keep?0x0Au:0u) && r[9]==(keep?8u:0u));}
++ {Fixture f(0,0,0);Map map;edpSetup(f,map);state.orgDisplay13RegsNeedUpdate=1;
++  assert(read(f.port,caps,rates,bw) && caps[1]==(keep?0x0A:0x14) && bw[0]==(keep?0x0A:0x14));
++  const auto r=record();assert(r[2]==13500 && r[3]==0x0A && !r[1]);}
++ // Only the panel DDI is read and capped.
++ {Fixture f(0,0,0);Map map;edpSetup(f,map,false);state.orgDisplay13RegsNeedUpdate=1;display13EDPFirmware.depth=8;
++  uint8_t c[16];assert(!XE::wrapDisplay13ReadAUX(f.port,0,c,16) && c[1]==0x14 && !display13EDPFirmware.read);}
++ printf("PASS Display13 eDP firmware link: read once, rates capped at the firmware's only with keep, the panel untouched (%s)\n",keep?"keep":"no keep");
++}
+ // The donor's training pattern writes in the firmware's and Linux's order:
+ // TRAINING_PATTERN_SET goes to the panel with the next TRAINING_LANEx_SET,
+ // after the source sends the pattern; for clock recovery once the DDI buffer
+@@ -653,6 +691,7 @@ int main(int argc,char **argv){
+  capsScenarios(keep);
+  // A donor build the decision hook does not match keeps nothing: its caps stay native.
+  capsScenarios(keep,false);
++ firmwareScenarios(keep);
+  linkScenarios();
+  if(keep){keepScenarios();blankScenarios();}else offScenario();
+  return 0;
+diff --git a/tests/display13_edp_link.cpp b/tests/display13_edp_link.cpp
+index fb1d66c..0a02ce9 100644
+--- a/tests/display13_edp_link.cpp
++++ b/tests/display13_edp_link.cpp
+@@ -187,6 +187,31 @@ int main() {
+         assert(!restore(Backlight{},0,0).control);
+         ++cases;
+     }
++    // The firmware's link format. The ATNA40CT01 as the IdeaPad's firmware
++    // leaves it: LINK_BW_SET 0x14 next to LINK_RATE_SET 3 (2.7 Gbps), 8 bpc
++    // on DDI A (TRANS_DDI_FUNC_CTL 0x8A010102); the donor's own link at
++    // 5.4 Gbps and 10 bpc is 0x8A110102.
++    {
++        const uint8_t table[16]={0xa4,0x1f,0x30,0x2a,0x76,0x2f,0xbc,0x34,0x48,0x3f,0x60,0x54,0x78,0x69,0,0};
++        assert(firmwareRate(table,0x14,3)==13500 && firmwareBW(13500)==0x0A);
++        assert(firmwareRate(table,0,0)==8100 && firmwareRate(table,0,6)==27000 && firmwareBW(27000)==0x14);
++        assert(firmwareRate(table,0x14,0)==27000);           // index 0 next to LINK_BW_SET: its rate
++        assert(firmwareRate(table,0x0A,7)==10*BWUnit);        // index past the table: LINK_BW_SET
++        assert(!firmwareRate(table,0,7) && !firmwareRate(table,0x0C,0) && !firmwareRate(nullptr,0,0));
++        assert(firmwareRate(nullptr,0x14,3)==27000);
++        const uint8_t unordered[16]={0x30,0x2a,0xa4,0x1f};assert(firmwareRate(unordered,0x0A,1)==13500);
++        assert(!firmwareRate(unordered,0,1));
++        assert(firmwareRate(table,0x14,4)==16200 && !firmwareBW(16200) && !firmwareBW(0) && firmwareBW(8100)==0x06);
++        assert(firmwareDepth(0x8A010102,0)==8 && firmwareDepth(0x8A110102,0)==10 && firmwareDepth(0x8A210102,0)==6);
++        assert(!firmwareDepth(0x8A010102,1) && !firmwareDepth(0x0A010102,0) && !firmwareDepth(UINT32_MAX,0));
++        assert(!firmwareDepth(0x89010102,0) && firmwareDepth(0x92010102,1)==8 && !firmwareDepth(0x8A410102,0));
++        Firmware f;assert(!viewBW(f,false) && !viewDepth(f,false) && viewBW(f,true)==0x0A && viewDepth(f,true)==8);
++        f.bw=0x14;assert(viewBW(f,true)==0x0A && viewDepth(f,true)==8);  // both or neither
++        f.depth=10;assert(viewBW(f,true)==0x14 && viewDepth(f,true)==10);
++        assert(!viewBW(f,false) && !viewDepth(f,false));                // without keep: the panel's own
++        f.bw=0;assert(viewBW(f,true)==0x0A && viewDepth(f,true)==8);
++        ++cases;
++    }
+     printf("PASS Display13 eDP link decisions (%u cases)\n",cases);
+     return 0;
+ }
+diff --git a/tests/display13_tiling.py b/tests/display13_tiling.py
+index cd5b41c..585fb14 100644
+--- a/tests/display13_tiling.py
++++ b/tests/display13_tiling.py
+@@ -106,6 +106,12 @@ bool adlnFixedSysMemEnabled=true;
+ bool checkKernelArgument(const char *){return false;}
+ bool xelpDisplay13Device(IOPCIDevice *){return true;}
+ bool xelpMemoryMatches(IOPCIDevice *){return true;}
++// The firmware's panel depth record (-wex-edp-keep) is a leaf here; its
++// readout and views are covered by display13_edp_link and tgl_panel_depth_route.
++#include "kern_display13_edp_link.hpp"
++Display13EDPLink::Firmware display13EDPFirmware;unsigned edpFirmwarePublished=0;
++bool display13EDPKeepActive(){return false;}
++void display13EDPFirmwarePublish(bool){++edpFirmwarePublished;}
+ struct XE {
+  bool display13FramebufferRequested=true,display13BootReady=true,tglActive=true,adlpDisplaySelected=true;
+  bool dsiFreePlane=true,dsiFreeScaler=true,dsiDetachPath=true,dsiRemovePath=true,dsiPipeMap=true;
+diff --git a/tests/tgl_panel_depth_route.py b/tests/tgl_panel_depth_route.py
+index 3499f03..27b7823 100644
+--- a/tests/tgl_panel_depth_route.py
++++ b/tests/tgl_panel_depth_route.py
+@@ -53,12 +53,14 @@ struct XE {
+  Ports firmwarePorts;mach_vm_address_t orgTGLModeTiming;
+  static uint32_t tglPanelDepthPort(void *);
+  static void wrapTGLModeTiming(void *,void *,void *);
+- static bool display13EDPKeepActive();
++ static uint32_t display13EDPDepth();
+ } state,*callbackXE=&state;
+ struct TGLPanelDepthCache {void *port;uint32_t maximum;};
+ TGLPanelDepthCache tglPanelDepthCache[2];
+ #define FunctionCast(f,p) reinterpret_cast<decltype(&f)>(p)
+-bool keepArg=false,keepHook=true;bool XE::display13EDPKeepActive(){return keepArg && keepHook;}
++// The depth the donor is shown on the panel (kern_xe.cpp, Display13EDPLink::viewDepth).
++bool keepArg=false,keepHook=true;uint32_t firmwareDepth=0;
++uint32_t XE::display13EDPDepth(){return !(keepArg && keepHook) ? 0 : firmwareDepth ? firmwareDepth : 8;}
+ PRODUCTION
+ void native(void *,void *,void *){++calls;}
+ template<class T> void put(uint8_t *p,unsigned off,T v){memcpy(p+off,&v,sizeof(v));}
+@@ -104,6 +106,14 @@ int main(){
+   assert(*reinterpret_cast<uint16_t *>(timing+0x8A)==(test==1?2:4) && record[1]==(test==1?8U:10U));
+  }
+  keepArg=false;keepHook=true;
++ // The firmware's depth with -wex-edp-keep, only on the panel DDI and only
++ // downwards; without it the EDID maximum stands.
++ for(unsigned test=0;test<5;++test){
++  firmwareDepth=test==3?10:8;keepArg=test!=4;state.adlnOutputWiring.panel=test==2?2:1;put(timing,0x8A,uint16_t(4));
++  XE::wrapTGLModeTiming(nullptr,fb,timing);
++  assert(*reinterpret_cast<uint16_t *>(timing+0x8A)==(test<2?2:4) && record[1]==(test<2?8U:10U));
++ }
++ firmwareDepth=0;keepArg=false;
+  puts("PASS: production owner/port guards and unused-controller argument");
+ }
+ '''.replace('PRODUCTION',s[start:end])

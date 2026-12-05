@@ -1,0 +1,481 @@
+From 461abf19e9ef7aad3446b77c47423f03f1e6544e Mon Sep 17 00:00:00 2001
+From: nickk19 <nikko8204@gmail.com>
+Date: Sun, 15 Nov 2026 14:35:20 +0000
+Subject: [PATCH 4/9] Display13: initialize the combo PHYs and display core
+ after a power loss
+
+A system sleep powers the display off. The firmware initialized the combo
+PHYs and set a few display core registers at boot; after the sleep they
+read their reset values, and nothing sets them again: WEX's Display 13
+restore replaces the donor's restorePowerWellsState, whose
+enableDisplayEngine/enableComboPhy would have re-enabled the PHYs.
+
+When a restore finds the display powered off, WEX now does what Linux
+i915's display core init does on resume:
+
+- Combo PHYs A and B on the eDP/DP path are initialized as
+  icl_combo_phys_init does: PHY_MISC power-down cleared, ODCC/DCC,
+  process monitor references for the PORT_COMP_DW3 voltage and process,
+  IREFGEN on PHY A, COMP_INIT and CL_POWER_DOWN_ENABLE. A PHY that reads
+  back initialized is left alone. The DSI path keeps restoring PHY A
+  from its boot image.
+- CHICKEN_MISC_2 DISABLE_DPT, XELPD_DISPLAY_ERR_FATAL_MASK, CHICKEN_DCPR_1
+  DISABLE_FLR_SRC and the UNDERRUN_RECOVERY_DISABLE bit of each powered
+  pipe's PIPE_CHICKEN are set again where missing, before any plane
+  scans out. With DISABLE_DPT clear, tiled planes fetch through a display
+  page table the donor never builds: pipes run, flips land, there is no
+  underrun and the output is black.
+
+The writes go through IO objects that accept only those registers.
+WEXDisplay13ComboPHY and WEXDisplay13Core record each such restore with
+the values before and after.
+
+Thatisjigen's fork commit 777d3ae (-wex-system-sleep) found that a sleep
+clears CHICKEN_MISC_2, the error mask and the pipe chicken bits. The
+registers and bits here follow Linux i915 (intel_combo_phy.c,
+intel_display_power.c, intel_dpt.c, icl_set_pipe_chicken).
+tests/display13_combo_phy.cpp and tests/display13_core.cpp cover both
+sequences.
+---
+ WhateverXe/kern_display13_combo_phy.hpp | 64 ++++++++++++++++++
+ WhateverXe/kern_display13_core.hpp      | 67 +++++++++++++++++++
+ WhateverXe/kern_xe.cpp                  | 63 ++++++++++++++++++
+ tests/display13_combo_phy.cpp           | 88 +++++++++++++++++++++++++
+ tests/display13_core.cpp                | 65 ++++++++++++++++++
+ tests/display13_shared_restore.py       | 10 ++-
+ 6 files changed, 355 insertions(+), 2 deletions(-)
+ create mode 100644 WhateverXe/kern_display13_combo_phy.hpp
+ create mode 100644 WhateverXe/kern_display13_core.hpp
+ create mode 100644 tests/display13_combo_phy.cpp
+ create mode 100644 tests/display13_core.cpp
+
+diff --git a/WhateverXe/kern_display13_combo_phy.hpp b/WhateverXe/kern_display13_combo_phy.hpp
+new file mode 100644
+index 0000000..7013088
+--- /dev/null
++++ b/WhateverXe/kern_display13_combo_phy.hpp
+@@ -0,0 +1,64 @@
++// Display 13 combo PHY initialization after the display lost power, as Linux
++// i915 does it (intel_combo_phy.c, icl_combo_phys_init, display version 12+).
++// The firmware initializes the combo PHYs at boot. A system sleep powers the
++// display off and the PHYs come back uninitialized: PORT_COMP_DW0 COMP_INIT
++// clear, process monitor references, IREFGEN, the ODCC/DCC settings and
++// CL_POWER_DOWN_ENABLE at their reset values. The donor's restorePowerWellsState,
++// which re-enables them through enableDisplayEngine/enableComboPhy, is replaced
++// by WEX's Display 13 restore, so on the eDP/DP path nothing initialized them;
++// the DSI path restores PHY A from its own boot image.
++#ifndef kern_display13_combo_phy_hpp
++#define kern_display13_combo_phy_hpp
++#include <stdint.h>
++
++namespace Display13ComboPHY {
++constexpr uint32_t Count=2; // PHY A (DDI A) and PHY B (DDI B).
++constexpr uint32_t base(uint32_t phy) {return phy ? 0x6C000 : 0x162000;}
++constexpr uint32_t phyMisc(uint32_t phy) {return 0x64C00+4*phy;}
++constexpr uint32_t CompDW0=0x100, CompDW1=0x104, CompDW3=0x10C, CompDW8=0x120, CompDW9=0x124, CompDW10=0x128;
++constexpr uint32_t ClDW5=0x014, TxDW8Group=0x6A0, TxDW8Lane0=0x8A0, PcsDW1Group=0x604, PcsDW1Lane0=0x804;
++constexpr uint32_t CompInit=1U<<31, IRefGen=1U<<24, ClPowerDownEnable=1U<<4, DeIOCompPowerDown=1U<<23;
++constexpr uint32_t OdccClkSel=1U<<31, OdccDivMask=3U<<29, OdccDiv2=1U<<29, DccModeMask=3U<<20, RunDccOnce=0;
++constexpr uint32_t ProcessMask=7U<<26, VoltageMask=3U<<24;
++
++// Process monitor reference values by PORT_COMP_DW3 voltage and process.
++struct Procmon {uint32_t dw1,dw9,dw10;};
++inline Procmon procmon(uint32_t dw3) {
++    switch(dw3&(ProcessMask|VoltageMask)) {
++    case 1U<<24: return {0x00000000,0x86E172C7,0x77CA5EAB};             // 0.95 V dot0
++    case (1U<<24)|(1U<<26): return {0x00000000,0x93F87FE1,0x8AE871C5};  // 0.95 V dot1
++    case 2U<<24: return {0x00000000,0x98FA82DD,0x89E46DC1};             // 1.05 V dot0
++    case (2U<<24)|(1U<<26): return {0x00440000,0x9A00AB25,0x8AE38FF1};  // 1.05 V dot1
++    default: return {0x00000000,0x62AB67BB,0x51914F96};                 // 0.85 V dot0 (and unknown)
++    }
++}
++// PHY A drives the compensation resistors for B and C.
++constexpr bool master(uint32_t phy) {return phy==0;}
++
++// icl_combo_phy_enabled: powered up and compensated.
++template<class IO> bool enabled(IO &io,uint32_t phy) {
++    const auto misc=io.read(phyMisc(phy)),comp=io.read(base(phy)+CompDW0);
++    if(misc==UINT32_MAX || comp==UINT32_MAX)return false;
++    return !(misc&DeIOCompPowerDown) && (comp&CompInit);
++}
++
++// icl_combo_phys_init for one PHY. Returns whether the PHY reads back
++// initialized; false without a write when a register is unreadable.
++template<class IO> bool init(IO &io,uint32_t phy) {
++    const auto b=base(phy);
++    const uint32_t regs[]={phyMisc(phy),b+TxDW8Lane0,b+PcsDW1Lane0,b+CompDW1,b+CompDW3,b+CompDW8,b+CompDW0,b+ClDW5};
++    for(auto reg:regs)if(io.read(reg)==UINT32_MAX)return false;
++    io.write(phyMisc(phy),io.read(phyMisc(phy))&~DeIOCompPowerDown);
++    io.write(b+TxDW8Group,(io.read(b+TxDW8Lane0)&~OdccDivMask)|OdccClkSel|OdccDiv2);
++    io.write(b+PcsDW1Group,(io.read(b+PcsDW1Lane0)&~DccModeMask)|RunDccOnce);
++    const auto ref=procmon(io.read(b+CompDW3));
++    io.write(b+CompDW1,(io.read(b+CompDW1)&~0x00FF00FFU)|ref.dw1);
++    io.write(b+CompDW9,ref.dw9);
++    io.write(b+CompDW10,ref.dw10);
++    if(master(phy))io.write(b+CompDW8,io.read(b+CompDW8)|IRefGen);
++    io.write(b+CompDW0,io.read(b+CompDW0)|CompInit);
++    io.write(b+ClDW5,io.read(b+ClDW5)|ClPowerDownEnable);
++    return enabled(io,phy);
++}
++}
++#endif
+diff --git a/WhateverXe/kern_display13_core.hpp b/WhateverXe/kern_display13_core.hpp
+new file mode 100644
+index 0000000..2ef723e
+--- /dev/null
++++ b/WhateverXe/kern_display13_core.hpp
+@@ -0,0 +1,67 @@
++// Display 13 core registers that a system sleep resets and the donor never
++// programs, set again as Linux i915 sets them on resume. The firmware leaves
++// them set at boot; after a sleep they read 0.
++//  - CHICKEN_MISC_2 (0x42084) bit 30, CHICKEN_MISC_DISABLE_DPT: Linux sets it
++//    on display 13 when it does not use a display page table
++//    (intel_dpt_configure). The donor never builds one. With the bit clear,
++//    tiled planes fetch through a DPT that does not exist: pipes run, flips
++//    land, no underrun, and the output is black.
++//  - XELPD_DISPLAY_ERR_FATAL_MASK (0x4421C): all ones (icl_display_core_init,
++//    Wa_14011503030).
++//  - CHICKEN_DCPR_1 (0x46430) bit 15, DISABLE_FLR_SRC: set with power well 1
++//    on Alder Lake-P (hsw_power_well_enable, Wa_16013190616).
++//  - PIPE_CHICKEN (0x70038 + 0x1000 * pipe) bit 30,
++//    UNDERRUN_RECOVERY_DISABLE_ADLP: "Underrun recovery must always be
++//    disabled on display 13+" (icl_set_pipe_chicken), for each powered pipe.
++// Each is set before any plane scans out, read-modify-write, and only where it
++// is not set already.
++#ifndef kern_display13_core_hpp
++#define kern_display13_core_hpp
++#include <stdint.h>
++
++namespace Display13Core {
++constexpr uint32_t ChickenMisc2=0x42084, DisableDPT=1U<<30;
++constexpr uint32_t ErrorFatalMask=0x4421C, AllErrors=0xFFFFFFFFU;
++constexpr uint32_t ChickenDCPR1=0x46430, DisableFLRSource=1U<<15;
++constexpr uint32_t UnderrunRecoveryDisable=1U<<30;
++constexpr uint32_t Pipes=3;
++constexpr uint32_t pipeChicken(uint32_t pipe) {return 0x70038+0x1000*pipe;}
++
++struct Register {uint32_t reg, bits;};
++constexpr Register core[]={{ChickenMisc2,DisableDPT},{ErrorFatalMask,AllErrors},{ChickenDCPR1,DisableFLRSource}};
++constexpr uint32_t CoreCount=sizeof(core)/sizeof(core[0]);
++
++// Values before and after, UINT32_MAX for a register not read (unreadable, or
++// the pipe not powered).
++struct Result {
++    uint32_t before[CoreCount+Pipes] {}, after[CoreCount+Pipes] {};
++    uint32_t written {};        // Bit i: entry i was written.
++};
++
++// Set the bits where they are missing. powered(pipe) says whether a pipe's
++// registers can be accessed.
++template<class IO,class Powered> Result restore(IO &io,Powered powered) {
++    Result r;
++    const auto set=[&](uint32_t i,uint32_t reg,uint32_t bits) {
++        const auto v=io.read(reg);r.before[i]=r.after[i]=v;
++        if(v==UINT32_MAX || (v&bits)==bits)return;
++        io.write(reg,v|bits);r.written|=1U<<i;r.after[i]=io.read(reg);
++    };
++    for(uint32_t i=0;i<CoreCount;++i)set(i,core[i].reg,core[i].bits);
++    for(uint32_t pipe=0;pipe<Pipes;++pipe) {
++        const auto i=CoreCount+pipe;
++        if(powered(pipe))set(i,pipeChicken(pipe),UnderrunRecoveryDisable);
++        else r.before[i]=r.after[i]=UINT32_MAX;
++    }
++    return r;
++}
++// Every register read back with its bits, or left alone as unreadable.
++inline bool complete(const Result &r) {
++    for(uint32_t i=0;i<CoreCount+Pipes;++i) {
++        const auto bits=i<CoreCount ? core[i].bits : UnderrunRecoveryDisable;
++        if(r.after[i]!=UINT32_MAX && (r.after[i]&bits)!=bits)return false;
++    }
++    return true;
++}
++}
++#endif
+diff --git a/WhateverXe/kern_xe.cpp b/WhateverXe/kern_xe.cpp
+index d29e5e8..fb8e81f 100644
+--- a/WhateverXe/kern_xe.cpp
++++ b/WhateverXe/kern_xe.cpp
+@@ -94,6 +94,8 @@ void endTGLBootMode(void *path) {
+ #include "kern_tgl_combo_signal.hpp"
+ #include "kern_display13_edp_keep.hpp"
+ #include "kern_display13_edp_blank.hpp"
++#include "kern_display13_combo_phy.hpp"
++#include "kern_display13_core.hpp"
+ #include "kern_tgl_panel_depth.hpp"
+ #include "kern_xelp_panel_power.hpp"
+ #include "kern_display13_panel.hpp"
+@@ -10957,6 +10959,61 @@ static bool display13RetainedEngine(bool repair) {
+     return Display13DBUF::retainedSlices(buffers,expected,true);
+ }
+ 
++// Combo PHY initialization after a power loss (kern_display13_combo_phy.hpp):
++// writes only PHY_MISC and the combo PHY A/B registers that sequence programs.
++struct Display13FBComboPHYIO : Display13FBBootIO {
++ explicit Display13FBComboPHYIO(IOMemoryMap *m):Display13FBBootIO{m} {}
++ uint32_t read(uint32_t r) const {return readable(r) ? Display13FBPowerIO::read(r) : UINT32_MAX;}
++ void write(uint32_t r,uint32_t v) {
++  namespace P=Display13ComboPHY;
++  const uint32_t offsets[]={P::TxDW8Group,P::PcsDW1Group,P::CompDW1,P::CompDW9,P::CompDW10,P::CompDW8,P::CompDW0,P::ClDW5};
++  bool allowed=false;
++  for(uint32_t phy=0;phy<P::Count;++phy) {
++   if(r==P::phyMisc(phy))allowed=true;
++   for(auto o:offsets)if(r==P::base(phy)+o)allowed=true;
++  }
++  if(allowed && readable(r))*reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+r)=v;
++ }
++};
++// WEXDisplay13ComboPHY, after each restore that found the display powered off
++// on the eDP/DP path: version 1, then per PHY (A, B): initialized before,
++// PORT_COMP_DW0 and PHY_MISC before, initialized after, PORT_COMP_DW0,
++// TX_DW8 lane 0, PCS_DW1 lane 0 and CL_DW5 after.
++static void display13ComboPHYRestore(IOMemoryMap *map) {
++ namespace P=Display13ComboPHY;
++ Display13FBComboPHYIO io{map};uint32_t record[1+8*P::Count]={1};
++ for(uint32_t phy=0;phy<P::Count;++phy) {
++  auto r=record+1+8*phy;const auto b=P::base(phy);
++  r[0]=P::enabled(io,phy);r[1]=io.read(b+P::CompDW0);r[2]=io.read(P::phyMisc(phy));
++  r[3]=r[0] ? 1 : P::init(io,phy);
++  r[4]=io.read(b+P::CompDW0);r[5]=io.read(b+P::TxDW8Lane0);r[6]=io.read(b+P::PcsDW1Lane0);r[7]=io.read(b+P::ClDW5);
++ }
++ IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13ComboPHY",record,sizeof(record));
++}
++// The display core registers Linux sets again on resume (kern_display13_core.hpp).
++struct Display13FBCoreIO : Display13FBBootIO {
++ explicit Display13FBCoreIO(IOMemoryMap *m):Display13FBBootIO{m} {}
++ uint32_t read(uint32_t r) const {return readable(r) ? Display13FBPowerIO::read(r) : UINT32_MAX;}
++ void write(uint32_t r,uint32_t v) {
++  namespace K=Display13Core;
++  bool allowed=false;
++  for(const auto &e:K::core)if(r==e.reg)allowed=true;
++  for(uint32_t pipe=0;pipe<K::Pipes;++pipe)if(r==K::pipeChicken(pipe))allowed=true;
++  if(allowed && readable(r))*reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+r)=v;
++ }
++};
++// WEXDisplay13Core, after each restore that found the display powered off:
++// version 1, entries written (bit i), then before and after for
++// CHICKEN_MISC_2, XELPD_DISPLAY_ERR_FATAL_MASK, CHICKEN_DCPR_1 and
++// PIPE_CHICKEN A-C (UINT32_MAX: not read).
++static void display13CoreRestore(IOMemoryMap *map) {
++ namespace K=Display13Core;
++ Display13FBCoreIO io{map};const auto wells=io.read(Display13Power::Driver);
++ const auto r=K::restore(io,[&](uint32_t pipe){return Display13FBIRQ::powered(wells,pipe);});
++ constexpr uint32_t n=K::CoreCount+K::Pipes;uint32_t record[2+2*n]={1,r.written};
++ for(uint32_t i=0;i<n;++i) {record[2+i]=r.before[i];record[2+n+i]=r.after[i];}
++ IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13Core",record,sizeof(record));
++}
+ // Called with the display owner lock. No framebuffer or connector owns this
+ // transition. Native global wake and a transport that bypasses native wake
+ // both enter here; a second caller must not reset an already running peer.
+@@ -11017,6 +11074,12 @@ bool XE::restoreDisplay13ResourcesLocked(void *power,bool waking) {
+         cold[3]=io.read(reg);return cold[3]!=UINT32_MAX && (cold[3]&1);
+     };
+     result=Display13Power::restore(io,c.bridge.state,c.restorePending,selectDSI);
++    // The combo PHYs lost their initialization with the display power, as in
++    // Linux's display core init. The DSI path restores PHY A from its boot image.
++    if(result.status==Display13Power::Status::Complete && c.restorePending && !callbackXE->adlnOutputWiring.dsi)
++        display13ComboPHYRestore(c.map);
++    // So did the core registers of Linux's display core init, before any plane scans out.
++    if(result.status==Display13Power::Status::Complete && c.restorePending)display13CoreRestore(c.map);
+     if(result.status==Display13Power::Status::Complete && c.restorePending) {
+         // No clock/MBUS writes after any output starts scanning out.
+         if(!Display13FBIRQ::consumersStopped(io,7,c.transcoders))result.status=Display13Power::Status::NotReady;
+diff --git a/tests/display13_combo_phy.cpp b/tests/display13_combo_phy.cpp
+new file mode 100644
+index 0000000..8362916
+--- /dev/null
++++ b/tests/display13_combo_phy.cpp
+@@ -0,0 +1,88 @@
++// Display 13 combo PHY initialization after a power loss, against Linux's
++// icl_combo_phys_init. Register values are the IdeaPad Slim 5 14IAH8's PHY A:
++// as the firmware leaves it at boot, and as it reads after a system sleep.
++#include "kern_display13_combo_phy.hpp"
++#include <cassert>
++#include <cstdio>
++#include <map>
++#include <vector>
++using namespace Display13ComboPHY;
++struct IO {
++    std::map<uint32_t,uint32_t> r;std::vector<uint32_t> writes;std::vector<uint32_t> unreadable;
++    uint32_t read(uint32_t reg) {
++        for(auto u:unreadable)if(u==reg)return UINT32_MAX;
++        assert(r.count(reg));return r[reg];
++    }
++    void write(uint32_t reg,uint32_t v) {assert(r.count(reg));r[reg]=v;writes.push_back(reg);}
++};
++// PHY A after a system sleep (the TX/PCS group registers mirror lane 0).
++static IO afterSleep(uint32_t dw3=0xc0608227) {
++    IO io;const auto b=base(0);
++    io.r[phyMisc(0)]=0x23000000;io.r[b+CompDW0]=0x00005f41;io.r[b+CompDW1]=0x81440404;io.r[b+CompDW3]=dw3;
++    io.r[b+CompDW8]=0x000d0280;io.r[b+CompDW9]=0x0e9d3ebf;io.r[b+CompDW10]=0xf98721aa;io.r[b+ClDW5]=0x1204044b;
++    io.r[b+TxDW8Lane0]=0x50033cfc;io.r[b+TxDW8Group]=0x50033cfc;io.r[b+PcsDW1Lane0]=0x1c000004;io.r[b+PcsDW1Group]=0x1c000004;
++    return io;
++}
++int main() {
++    unsigned cases=0;
++    // The firmware's state at boot is initialized: nothing to do.
++    {
++        IO io;const auto b=base(0);
++        io.r[phyMisc(0)]=0x23000000;io.r[b+CompDW0]=0x80005f2f;
++        assert(enabled(io,0) && io.writes.empty());
++        io.r[phyMisc(0)]=0x23800000;assert(!enabled(io,0));    // DE_IO_COMP_PWR_DOWN
++        io.r[phyMisc(0)]=0x23000000;io.r[b+CompDW0]=0x00005f2f;assert(!enabled(io,0));
++        ++cases;
++    }
++    // After a system sleep: Linux's sequence and values (0.85 V, dot0 on this
++    // part, as PORT_COMP_DW3 reports), master PHY A.
++    {
++        auto io=afterSleep();const auto b=base(0);
++        assert(!enabled(io,0) && init(io,0));
++        assert(io.r[b+CompDW0]==0x80005f41 && io.r[b+CompDW9]==0x62AB67BB && io.r[b+CompDW10]==0x51914F96);
++        assert(io.r[b+CompDW1]==0x81000400);                     // the firmware's value at boot
++        assert(io.r[b+CompDW8]==0x010d0280);                     // IREFGEN, as at boot
++        assert(io.r[b+ClDW5]==0x1204045b);                       // CL_POWER_DOWN_ENABLE, as at boot
++        assert(io.r[b+TxDW8Group]==0xB0033cfc);                  // ODCC clock select, divide by 2
++        assert(io.r[b+PcsDW1Group]==0x1c000004 && io.r[phyMisc(0)]==0x23000000);
++        // Linux's order: PHY_MISC, TX_DW8, PCS_DW1, procmon, IREFGEN, COMP_INIT, CL_DW5.
++        const std::vector<uint32_t> order={phyMisc(0),b+TxDW8Group,b+PcsDW1Group,b+CompDW1,b+CompDW9,b+CompDW10,b+CompDW8,b+CompDW0,b+ClDW5};
++        assert(io.writes==order);
++        ++cases;
++    }
++    // PHY B is not a master: no IREFGEN. PHY_MISC power-down is cleared.
++    {
++        IO io;const auto b=base(1);
++        io.r[phyMisc(1)]=0x23800000;io.r[b+CompDW0]=0x00005f41;io.r[b+CompDW1]=0x81440404;io.r[b+CompDW3]=0xc0608227;
++        io.r[b+CompDW8]=0x000d0280;io.r[b+CompDW9]=0;io.r[b+CompDW10]=0;io.r[b+ClDW5]=0x1204044b;
++        io.r[b+TxDW8Lane0]=0x50033cfc;io.r[b+TxDW8Group]=0;io.r[b+PcsDW1Lane0]=0x1c300004;io.r[b+PcsDW1Group]=0;
++        assert(init(io,1));
++        assert(io.r[b+CompDW8]==0x000d0280 && io.r[phyMisc(1)]==0x23000000 && io.r[b+PcsDW1Group]==0x1c000004);
++        for(auto w:io.writes)assert(w!=b+CompDW8);
++        assert(base(1)==0x6C000 && phyMisc(1)==0x64C04);
++        ++cases;
++    }
++    // Every voltage/process combination Linux knows, and its fallback.
++    {
++        const uint32_t dw3s[]={0U,1U<<24,(1U<<24)|(1U<<26),2U<<24,(2U<<24)|(1U<<26),(2U<<24)|(2U<<26)};
++        const Procmon want[]={{0,0x62AB67BB,0x51914F96},{0,0x86E172C7,0x77CA5EAB},{0,0x93F87FE1,0x8AE871C5},
++                              {0,0x98FA82DD,0x89E46DC1},{0x00440000,0x9A00AB25,0x8AE38FF1},{0,0x62AB67BB,0x51914F96}};
++        for(unsigned i=0;i<6;++i) {
++            const auto p=procmon(dw3s[i]|0xc0008227);
++            assert(p.dw1==want[i].dw1 && p.dw9==want[i].dw9 && p.dw10==want[i].dw10);
++        }
++        auto io=afterSleep((2U<<24)|(1U<<26));assert(init(io,0));
++        assert(io.r[base(0)+CompDW1]==0x81440400);  // bits 23:16 and 7:0 replaced
++        ++cases;
++    }
++    // An unreadable register: no write at all.
++    {
++        auto io=afterSleep();io.unreadable.push_back(base(0)+CompDW3);
++        assert(!init(io,0) && io.writes.empty());
++        auto other=afterSleep();other.unreadable.push_back(phyMisc(0));
++        assert(!init(other,0) && other.writes.empty() && !enabled(other,0));
++        ++cases;
++    }
++    printf("PASS Display13 combo PHY init after a power loss (%u cases)\n",cases);
++    return 0;
++}
+diff --git a/tests/display13_core.cpp b/tests/display13_core.cpp
+new file mode 100644
+index 0000000..5d22f19
+--- /dev/null
++++ b/tests/display13_core.cpp
+@@ -0,0 +1,65 @@
++// Display 13 core registers set again after a system sleep, as Linux i915 sets
++// them on resume. Values are the IdeaPad Slim 5 14IAH8's: as the firmware
++// leaves them at boot, and as they read after a system sleep.
++#include "kern_display13_core.hpp"
++#include <cassert>
++#include <cstdio>
++#include <map>
++#include <vector>
++using namespace Display13Core;
++struct IO {
++    std::map<uint32_t,uint32_t> r;std::vector<uint32_t> writes;
++    uint32_t read(uint32_t reg) {auto i=r.find(reg);return i==r.end() ? UINT32_MAX : i->second;}
++    void write(uint32_t reg,uint32_t v) {assert(r.count(reg));r[reg]=v;writes.push_back(reg);}
++};
++static IO afterSleep() {
++    IO io;io.r[ChickenMisc2]=0;io.r[ErrorFatalMask]=0;io.r[ChickenDCPR1]=0x2008;
++    io.r[pipeChicken(0)]=0x80;io.r[pipeChicken(1)]=0;io.r[pipeChicken(2)]=0;
++    return io;
++}
++int main() {
++    unsigned cases=0;
++    const auto pipeA=[](uint32_t pipe){return pipe==0;};
++    // After a sleep: each bit back, read-modify-write, pipe A only while the
++    // other pipes are off; the firmware's values where it has only these bits.
++    {
++        auto io=afterSleep();const auto r=restore(io,pipeA);
++        assert(io.r[ChickenMisc2]==0x40000000 && io.r[ErrorFatalMask]==0xFFFFFFFF);
++        assert(io.r[ChickenDCPR1]==0xA008 && io.r[pipeChicken(0)]==0x40000080);
++        assert(!io.r[pipeChicken(1)] && !io.r[pipeChicken(2)]);
++        assert((io.writes==std::vector<uint32_t>{ChickenMisc2,ErrorFatalMask,ChickenDCPR1,pipeChicken(0)}));
++        assert(r.written==0xF && !r.before[0] && r.after[0]==0x40000000 && r.before[3]==0x80 && r.after[3]==0x40000080);
++        assert(r.before[4]==UINT32_MAX && r.after[5]==UINT32_MAX && complete(r));
++        ++cases;
++    }
++    // The firmware's state at boot: nothing to write.
++    {
++        IO io;io.r[ChickenMisc2]=0x40000000;io.r[ErrorFatalMask]=0xFFFFFFFF;io.r[ChickenDCPR1]=0xA408;
++        io.r[pipeChicken(0)]=0x40000080;io.r[pipeChicken(1)]=0x40000000;io.r[pipeChicken(2)]=0;
++        const auto r=restore(io,[](uint32_t pipe){return pipe<2;});
++        assert(io.writes.empty() && !r.written && complete(r) && io.r[ChickenDCPR1]==0xA408);
++        ++cases;
++    }
++    // Other bits stay; every powered pipe gets its bit.
++    {
++        auto io=afterSleep();io.r[ChickenMisc2]=0x00000005;io.r[ChickenDCPR1]=0x00400000;io.r[pipeChicken(2)]=0x8000;
++        const auto r=restore(io,[](uint32_t){return true;});
++        assert(io.r[ChickenMisc2]==0x40000005 && io.r[ChickenDCPR1]==0x00408000);
++        assert(io.r[pipeChicken(1)]==0x40000000 && io.r[pipeChicken(2)]==0x40008000 && r.written==0x3F);
++        ++cases;
++    }
++    // Unreadable registers are not written; a write that does not stick is reported.
++    {
++        IO io;io.r[ErrorFatalMask]=0;
++        const auto r=restore(io,[](uint32_t){return false;});
++        assert((io.writes==std::vector<uint32_t>{ErrorFatalMask}) && r.before[0]==UINT32_MAX && r.written==2 && complete(r));
++        struct Stuck : IO {void write(uint32_t reg,uint32_t) {writes.push_back(reg);}} stuck;
++        stuck.r=afterSleep().r;
++        const auto s=restore(stuck,pipeA);
++        assert(s.written==0xF && !complete(s) && !s.after[0]);
++        ++cases;
++    }
++    assert(CoreCount==3 && pipeChicken(1)==0x71038 && pipeChicken(2)==0x72038);
++    printf("PASS Display13 core registers after a power loss (%u cases)\n",cases);
++    return 0;
++}
+diff --git a/tests/display13_shared_restore.py b/tests/display13_shared_restore.py
+index 2c9e51d..ecea111 100644
+--- a/tests/display13_shared_restore.py
++++ b/tests/display13_shared_restore.py
+@@ -62,9 +62,13 @@ template<class F>Display13Power::Result modelRestore(Display13FBBootIO&,Display1
+  state.suspended=false;Display13Power::Result result;result.status=Display13Power::Status::Complete;return result;
+ }
+ bool modelPublish(Display13Power::NativeBridge&,void*,unsigned,void*,unsigned){return true;}
++// The combo PHY and display core init after a power loss are leaves here
++// (display13_combo_phy and display13_core cover them); only the calls count.
++unsigned phyRestores=0,coreRestores=0;
++void display13ComboPHYRestore(Map*){++phyRestores;}void display13CoreRestore(Map*){++coreRestores;}
+ using mach_vm_address_t=uintptr_t;
+ struct XE {
+- bool display13FBLifecycleHooksReady=true;uintptr_t adlnWorkLoopInGate=0,adlnWorkLoopTryClose=0,adlnWorkLoopOpen=0;
++ struct {bool dsi=false;}adlnOutputWiring;bool display13FBLifecycleHooksReady=true;uintptr_t adlnWorkLoopInGate=0,adlnWorkLoopTryClose=0,adlnWorkLoopOpen=0;
+  bool restoreDisplay13ResourcesLocked(void*,bool);
+  bool enableDisplay13EngineLocked(void*) {
+   ++enables;auto &c=display13FBPower;assert(c.map->regs[0x42084/4]&(1U<<30));
+@@ -104,11 +108,13 @@ int main(){
+   const auto pipe=binding<3?binding:2;
+   map.regs[c.transcoders.control(pipe)/4]=active?0xc0000000:0;
+   if(binding<3)map.regs[0x6B400/4]=((pipe?pipe+4:0)<<12)|(active?0x80000000:0);
+-  reject=state==3;enables=0;
++  reject=state==3;enables=0;phyRestores=coreRestores=0;xe.adlnOutputWiring.dsi=binding<3;
+   const auto ready=xe.restoreDisplay13ResourcesLocked(power,true);
+   const bool expected=!active && state<2;
+   assert(ready==expected && enables==unsigned(expected) && c.restorePending==!expected);
+   if(expected)assert(map.regs[0x42084/4]==0x40000123 && display13FBIRQ.powerLost && display13FBIRQ.rearmPending);
++  // A restore after the power loss reinitializes the core and, off the DSI path, the combo PHYs.
++  assert(coreRestores==1 && phyRestores==unsigned(binding>=3));
+   if(active)assert(map.regs[0x42084/4]==(state==1?0x40000123:state==2?UINT32_MAX:0x123));
+   // A later caller retries the same lost-power generation. Busy consumers
+   // or transient register failure must not make retry permanently impossible.

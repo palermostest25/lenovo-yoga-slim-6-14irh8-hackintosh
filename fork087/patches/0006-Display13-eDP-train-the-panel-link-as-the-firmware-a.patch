@@ -1,0 +1,719 @@
+From a181ee820d438e409dcd86229f9d6dc0e545eff7 Mon Sep 17 00:00:00 2001
+From: nickk19 <nikko8204@gmail.com>
+Date: Sun, 15 Nov 2026 14:35:21 +0000
+Subject: [PATCH 6/9] Display13 eDP: train the panel link as the firmware and
+ Linux do
+
+The donor's AppleIntelPort::linkTraining differs from the firmware's GOP
+driver and from Linux i915 in a few places that matter to the Samsung
+ATNA40CT01 OLED of the Lenovo IdeaPad Slim 5 14IAH8. The donor still runs
+the training; WEX changes its view of the panel's receiver caps, adds the
+DPCD writes Linux makes before training and orders the training pattern
+writes as the GOP and Linux do (kern_display13_edp_link.hpp):
+
+- Training delays: setupPort takes the whole TRAINING_AUX_RD_INTERVAL
+  byte as a count of 4 ms, but bit 7 is EXTENDED_RECEIVER_CAPABILITY_
+  FIELD_PRESENT. The panel reports 0x80, so every clock recovery and
+  equalization step waited about 130 ms instead of 100 and 400 us. Reads
+  that start at 0x00D or 0x00E show the donor bits 6:0 only; the 16-byte
+  caps keep the flag the donor needs to fetch the extended caps.
+- ASSR is not offered to a panel that advertises TPS4: Linux never
+  enables it and the firmware leaves it off.
+- Equalization pattern: the donor does not see TPS4 next to TPS3, so it
+  equalizes with TPS3 as the GOP does.
+- Before the donor's LINK_BW_SET write, the receiver is set to D0
+  (SET_POWER, three tries 1 ms apart, as intel_dp_set_power) and 8b/10b
+  channel coding is selected, as Linux does; the donor writes neither.
+- Training pattern order: the donor sets TRAINING_PATTERN_SET in the sink
+  before the source sends the pattern. With that order the ATNA40CT01
+  recovered the clock only 130 to 265 ms after the pattern was set and
+  lost it at equalization. WEX holds TRAINING_PATTERN_SET and sends it
+  with the next TRAINING_LANEx_SET, as intel_dp_set_link_train does, for
+  clock recovery once the DDI buffer the donor enabled is active
+  (intel_wait_ddi_buf_active, at most 10 ms). Any other access to the
+  panel first delivers the held write; a new TRAINING_PATTERN_SET
+  replaces it.
+
+Only the panel DDI is affected, with or without -wex-edp-keep. WEXEDPLink
+records the caps reads changed, the link configurations with their
+SET_POWER and channel coding results, and the training pattern order.
+tests/display13_edp_link.cpp covers the view and the order;
+display13_edp_keep_route runs them through the production AUX wrappers.
+---
+ WhateverXe/kern_display13_edp_link.hpp     | 152 ++++++++++++++++++
+ WhateverXe/kern_xe.cpp                     |  84 +++++++++-
+ tests/display13_edp_keep_route_fixture.cpp | 169 ++++++++++++++++++++-
+ tests/display13_edp_keep_stubs.hpp         |  11 +-
+ tests/display13_edp_link.cpp               | 145 ++++++++++++++++++
+ 5 files changed, 547 insertions(+), 14 deletions(-)
+ create mode 100644 WhateverXe/kern_display13_edp_link.hpp
+ create mode 100644 tests/display13_edp_link.cpp
+
+diff --git a/WhateverXe/kern_display13_edp_link.hpp b/WhateverXe/kern_display13_edp_link.hpp
+new file mode 100644
+index 0000000..ad31401
+--- /dev/null
++++ b/WhateverXe/kern_display13_edp_link.hpp
+@@ -0,0 +1,152 @@
++// The internal eDP panel's link training, brought in line with the firmware's
++// GOP driver (IntelGopDriverAdlP) and Linux i915 (intel_dp_link_training.c,
++// tgl_ddi_pre_enable_dp) where the donor's AppleIntelPort::linkTraining
++// differs from both. The donor still runs the training; WEX changes its view
++// of the panel's receiver caps, adds the DPCD writes Linux makes before
++// training and orders the training pattern writes as the GOP and Linux do.
++//
++// Training delays. getDPCDInfo reads EDP_CONFIGURATION_CAP and
++// TRAINING_AUX_RD_INTERVAL as a pair (0x00D, two bytes) and setupPort takes
++// the whole interval byte as a count of 4 ms. In a DP 1.4 receiver bit 7 of
++// that byte is EXTENDED_RECEIVER_CAPABILITY_FIELD_PRESENT, not part of the
++// interval: the Samsung ATNA40CT01 reports 0x80, the donor computes 512 ms,
++// clamps it to 65 ms and then waits it twice (IOSleep plus IODelay), so every
++// clock recovery and equalization step waits about 130 ms instead of the
++// 100 us and 400 us of an interval of 0. In reads that start at 0x00D or 0x00E
++// the donor sees bits 6:0 only. The 16-byte receiver caps keep the flag: the
++// donor reads it there to fetch the extended caps at 0x2200.
++//
++// ASSR. The donor enables the alternate scrambler seed reset whenever the
++// panel advertises it (0x00D bit 0). Linux never enables it and the firmware
++// leaves it off; a panel that advertises TPS4 does not see it offered.
++//
++// Equalization pattern. The GOP equalizes with TPS3 whenever the panel
++// supports it (0x002 bit 6) and with TPS4 only otherwise; the donor, like
++// Linux, prefers TPS4 (0x003 bit 7). The donor does not see TPS4 next to TPS3,
++// so it equalizes with TPS3 as the firmware does.
++//
++// Before the link configuration (the donor's LINK_BW_SET write) Linux wakes
++// the receiver (SET_POWER 0x600 = D0) and selects 8b/10b channel coding
++// (MAIN_LINK_CHANNEL_CODING_SET 0x108 = 1); the donor writes neither.
++//
++// Training pattern order. The GOP and Linux (intel_dp_set_link_train) put the
++// pattern on the main link first and only then set TRAINING_PATTERN_SET in the
++// sink, Linux in one write with TRAINING_LANEx_SET, and Linux enters clock
++// recovery once the DDI buffer has left idle (intel_ddi_prepare_link_retrain).
++// The donor sets TRAINING_PATTERN_SET first, then the source pattern and the
++// drive levels, enables the buffer on its first clock recovery pass and writes
++// TRAINING_LANEx_SET. With that order the ATNA40CT01 recovered the clock only
++// 130 to 265 ms after the pattern was set, and lost it at equalization. WEX
++// holds the donor's TRAINING_PATTERN_SET and sends it with the next
++// TRAINING_LANEx_SET, as Linux does. Any other access to the panel first
++// delivers the held write; a new TRAINING_PATTERN_SET replaces it.
++#ifndef kern_display13_edp_link_hpp
++#define kern_display13_edp_link_hpp
++#include <stdint.h>
++
++namespace Display13EDPLink {
++constexpr uint32_t ReceiverCaps=0x000, ExtendedCaps=0x2200;
++constexpr uint32_t MaxLaneCount=0x002, MaxDownspread=0x003, ConfigCap=0x00D, AuxReadInterval=0x00E;
++constexpr uint32_t LinkBWSet=0x100, TrainingPatternSet=0x102, TrainingLaneSet=0x103, ChannelCoding=0x108, SetPower=0x600;
++constexpr uint8_t TPS3=0x40, TPS4=0x80, ASSR=0x01, ExtendedCapsPresent=0x80;
++constexpr uint8_t PowerD0=0x01, Coding8b10b=0x01, PatternMask=0x0F, PatternTPS1=0x01;
++constexpr uint32_t MaxLanes=4;
++
++struct State {
++    bool tps3 {};               // The panel advertised TPS3 in either copy of the caps.
++    bool tps4 {};               // The panel advertised TPS4 in either copy of the caps.
++    uint32_t assrHidden {};     // Reads ASSR was removed from.
++    uint32_t intervalMasked {}; // Reads the interval's bit 7 was removed from.
++    uint32_t tps4Hidden {};     // Reads TPS4 was removed from.
++};
++
++// A completed DPCD read of the panel, before the donor sees it.
++inline void view(State &s,uint32_t address,uint8_t *data,uint32_t length) {
++    if(!data || !length)return;
++    const auto at=[&](uint32_t reg)->uint8_t * {return reg>=address && reg-address<length ? data+(reg-address) : nullptr;};
++    const uint32_t bases[]={ReceiverCaps,ExtendedCaps};
++    for(const auto base:bases) {
++        if(auto b=at(base+MaxLaneCount))if(*b&TPS3)s.tps3=true;
++        if(auto b=at(base+MaxDownspread))if(*b&TPS4)s.tps4=true;
++    }
++    bool assr=false,tps4=false;
++    for(const auto base:bases) {
++        auto b=at(base+ConfigCap);
++        if(b && s.tps4 && (*b&ASSR)) {*b&=~ASSR;assr=true;}
++        auto d=at(base+MaxDownspread);
++        if(d && s.tps3 && (*d&TPS4)) {*d&=~TPS4;tps4=true;}
++    }
++    if(assr)++s.assrHidden;
++    if(tps4)++s.tps4Hidden;
++    if(address==ConfigCap || address==AuxReadInterval) {
++        auto b=at(AuxReadInterval);
++        if(b && (*b&ExtendedCapsPresent)) {*b&=~ExtendedCapsPresent;++s.intervalMasked;}
++    }
++}
++
++// A donor write to the panel about to be sent: true when it sets LINK_BW_SET,
++// so the link configuration starts and the writes Linux makes before it are due.
++inline bool startsLinkConfig(uint32_t address,const uint8_t *data,uint32_t length) {
++    return data && length && LinkBWSet>=address && LinkBWSet-address<length;
++}
++
++// The training pattern order.
++struct Order {
++    bool held {};
++    uint8_t pattern {};         // The held TRAINING_PATTERN_SET.
++    uint32_t holds {};          // TRAINING_PATTERN_SET writes held.
++    uint32_t joined {};         // Sent with TRAINING_LANEx_SET.
++    uint32_t delivered {};      // Sent alone before another access.
++    uint32_t replaced {};       // Superseded by another TRAINING_PATTERN_SET write.
++};
++enum class Step {
++    Pass,                       // Send the donor's access as it is.
++    Hold,                       // Keep the donor's TRAINING_PATTERN_SET; report it written.
++    Join,                       // Write TRAINING_PATTERN_SET followed by the donor's TRAINING_LANEx_SET.
++    Deliver,                    // Write the held TRAINING_PATTERN_SET alone, then the donor's access.
++};
++// A donor write to the panel about to be sent.
++inline Step write(Order &o,uint32_t address,const uint8_t *data,uint32_t length) {
++    if(address==TrainingPatternSet && length==1 && data && (data[0]&PatternMask)) {
++        if(o.held)++o.replaced;
++        o.held=true;o.pattern=data[0];++o.holds;
++        return Step::Hold;
++    }
++    if(!o.held)return Step::Pass;
++    o.held=false;
++    if(address==TrainingLaneSet && data && length && length<=MaxLanes) {++o.joined;return Step::Join;}
++    if(address<=TrainingPatternSet && TrainingPatternSet-address<length) {++o.replaced;return Step::Pass;}
++    ++o.delivered;return Step::Deliver;
++}
++// A donor read of the panel about to be sent.
++inline Step read(Order &o) {
++    if(!o.held)return Step::Pass;
++    o.held=false;++o.delivered;return Step::Deliver;
++}
++// The write Join sends: the held TRAINING_PATTERN_SET, then the lanes.
++// Returns its length.
++inline uint32_t join(uint8_t pattern,const uint8_t *lanes,uint32_t length,uint8_t (&out)[1+MaxLanes]) {
++    if(!lanes || !length || length>MaxLanes)return 0;
++    out[0]=pattern;
++    for(uint32_t i=0;i<length;++i)out[1+i]=lanes[i];
++    return 1+length;
++}
++// Clock recovery (TPS1) starts once the DDI buffer is active.
++inline bool clockRecovery(uint8_t pattern) {return (pattern&PatternMask)==PatternTPS1;}
++
++// DDI_BUF_CTL: enabled, and idle until the buffer is active.
++constexpr uint32_t BufferEnable=1U<<31, BufferIdle=1U<<7, BufferWaitUs=10000, BufferPollUs=10;
++constexpr uint32_t bufferControl(uint32_t ddi) {return 0x64000+0x100*ddi;}
++// intel_wait_ddi_buf_active: poll an enabled buffer until it leaves idle, at
++// most 10 ms. Returns the microseconds waited, BufferWaitUs on a timeout and
++// 0 for a buffer that is not enabled or already active.
++template<class Read,class Delay> uint32_t waitBufferActive(Read read,Delay delay,uint32_t ddi) {
++    uint32_t waited=0;
++    for(;;) {
++        const auto v=read(bufferControl(ddi));
++        if(v==UINT32_MAX || !(v&BufferEnable) || !(v&BufferIdle) || waited>=BufferWaitUs)return waited;
++        delay(BufferPollUs);waited+=BufferPollUs;
++    }
++}
++}
++#endif
+diff --git a/WhateverXe/kern_xe.cpp b/WhateverXe/kern_xe.cpp
+index 241154d..1ffd257 100644
+--- a/WhateverXe/kern_xe.cpp
++++ b/WhateverXe/kern_xe.cpp
+@@ -94,6 +94,7 @@ void endTGLBootMode(void *path) {
+ #include "kern_tgl_combo_signal.hpp"
+ #include "kern_display13_edp_keep.hpp"
+ #include "kern_display13_edp_blank.hpp"
++#include "kern_display13_edp_link.hpp"
+ #include "kern_display13_combo_phy.hpp"
+ #include "kern_display13_core.hpp"
+ #include "kern_tgl_panel_depth.hpp"
+@@ -7757,24 +7758,97 @@ static volatile uint32_t display13EDPKeepCalls=0,display13EDPKeepKept=0;
+ // The panel path whose latest mode-set decision kept the firmware's link; 0 once
+ // a complete mode set was requested. Read by -wex-edp-blank.
+ static volatile uintptr_t display13EDPKeepPath=0;
++// The panel's link training as Linux runs it (kern_display13_edp_link.hpp), with
++// or without -wex-edp-keep. WEXEDPLink, whenever it changes: version 2, reads
++// ASSR was removed from, reads the interval's bit 7 was removed from, link
++// configurations, then for the latest one the SET_POWER D0 result, its failed
++// tries and the MAIN_LINK_CHANNEL_CODING_SET result (UINT32_MAX before any),
++// reads TPS4 was removed from, TRAINING_PATTERN_SET writes held, joined to
++// TRAINING_LANEx_SET, delivered alone and replaced, then for the latest joined
++// write the microseconds waited for the DDI buffer, the waits that timed out
++// and its result.
++static Display13EDPLink::State display13EDPLink;
++static Display13EDPLink::Order display13EDPOrder;
++static uint32_t display13EDPLinkConfigs=0,display13EDPLinkLast[3]={UINT32_MAX,0,UINT32_MAX};
++// The last TRAINING_PATTERN_SET sent with TRAINING_LANEx_SET: microseconds the
++// clock recovery waited for the DDI buffer, waits that timed out, the result.
++static uint32_t display13EDPOrderLast[3]={0,0,UINT32_MAX};
++static void display13EDPLinkPublish() {
++ const auto &o=display13EDPOrder;
++ uint32_t record[15]={2,display13EDPLink.assrHidden,display13EDPLink.intervalMasked,display13EDPLinkConfigs,
++  display13EDPLinkLast[0],display13EDPLinkLast[1],display13EDPLinkLast[2],display13EDPLink.tps4Hidden,
++  o.holds,o.joined,o.delivered,o.replaced,display13EDPOrderLast[0],display13EDPOrderLast[1],display13EDPOrderLast[2]};
++ IORegistryEntry::getRegistryRoot()->setProperty("WEXEDPLink",record,sizeof(record));
++}
+ uint32_t XE::wrapDisplay13ReadAUX(void *port,uint32_t address,void *data,uint32_t length) {
+  auto &c=display13FBPower;if(!c.lock)return kIOReturnNotReady;
+- IOLockLock(c.lock);const bool ready=display13AUXReady(port,false);IOLockUnlock(c.lock);
++ namespace L=Display13EDPLink;
++ IOLockLock(c.lock);const bool ready=display13AUXReady(port,false);
++ const auto first=ready ? Display13FBMemory::field<uint32_t>(port,0x120) : UINT32_MAX;
++ const bool deliver=first<2 && (callbackXE->adlnOutputWiring.panel&(1U<<first)) && L::read(display13EDPOrder)==L::Step::Deliver;
++ uint8_t held=display13EDPOrder.pattern;IOLockUnlock(c.lock);
+  if(!ready)return kIOReturnNotReady;
++ // The panel's held TRAINING_PATTERN_SET goes out before anything is read.
++ if(deliver) {FunctionCast(wrapDisplay13WriteAUX,callbackXE->orgDisplay13WriteAUX)(port,L::TrainingPatternSet,&held,1);display13EDPLinkPublish();}
+  const auto r=FunctionCast(wrapDisplay13ReadAUX,callbackXE->orgDisplay13ReadAUX)(port,address,data,length);
+  IOLockLock(c.lock);const bool complete=display13AUXReady(port,false);
+  const auto ddi=complete ? Display13FBMemory::field<uint32_t>(port,0x120) : UINT32_MAX;
+  const bool panel=ddi<2 && (callbackXE->adlnOutputWiring.panel&(1U<<ddi));IOLockUnlock(c.lock);
++ if(!r && complete && panel) {
++  const auto before=display13EDPLink.assrHidden+display13EDPLink.intervalMasked+display13EDPLink.tps4Hidden;
++  L::view(display13EDPLink,address,static_cast<uint8_t *>(data),length);
++  if(display13EDPLink.assrHidden+display13EDPLink.intervalMasked+display13EDPLink.tps4Hidden!=before)display13EDPLinkPublish();
++ }
+  if(!r && complete && panel && display13EDPKeepActive())Display13EDPKeep::capLinkCaps(address,static_cast<uint8_t *>(data),length);
+  return r ? r : complete ? 0 : kIOReturnNotReady;
+ }
+ uint32_t XE::wrapDisplay13WriteAUX(void *port,uint32_t address,void *data,uint32_t length) {
+  auto &c=display13FBPower;if(!c.lock)return kIOReturnNotReady;
+- IOLockLock(c.lock);const bool ready=display13AUXReady(port,false);IOLockUnlock(c.lock);
++ namespace L=Display13EDPLink;
++ const auto bytes=static_cast<const uint8_t *>(data);
++ IOLockLock(c.lock);const bool ready=display13AUXReady(port,false);
++ const auto ddi=ready ? Display13FBMemory::field<uint32_t>(port,0x120) : UINT32_MAX;
++ const bool panel=ddi<2 && (callbackXE->adlnOutputWiring.panel&(1U<<ddi));
++ const auto step=panel ? L::write(display13EDPOrder,address,bytes,length) : L::Step::Pass;
++ uint8_t held=display13EDPOrder.pattern;IOLockUnlock(c.lock);
+  if(!ready)return kIOReturnNotReady;
+- const auto r=FunctionCast(wrapDisplay13WriteAUX,callbackXE->orgDisplay13WriteAUX)(port,address,data,length);
+- IOLockLock(c.lock);const bool complete=display13AUXReady(port,false);IOLockUnlock(c.lock);
+- return r ? r : complete ? 0 : kIOReturnNotReady;
++ const auto send=[&](uint32_t at,void *buffer,uint32_t count) {
++  return FunctionCast(wrapDisplay13WriteAUX,callbackXE->orgDisplay13WriteAUX)(port,at,buffer,count);
++ };
++ const auto finish=[&](uint32_t r) {
++  IOLockLock(c.lock);const bool complete=display13AUXReady(port,false);IOLockUnlock(c.lock);
++  return r ? r : complete ? 0 : kIOReturnNotReady;
++ };
++ // The panel's TRAINING_PATTERN_SET waits for the source to send the pattern.
++ if(step==L::Step::Hold) {display13EDPLinkPublish();return 0;}
++ if(step==L::Step::Deliver) {send(L::TrainingPatternSet,&held,1);display13EDPLinkPublish();}
++ if(step==L::Step::Join) {
++  // Clock recovery starts once the buffer the donor just enabled is active.
++  uint32_t waited=0;
++  if(L::clockRecovery(held)) {
++   const auto read=[&](uint32_t reg) {
++    IOLockLock(c.lock);Display13FBPowerIO io{c.map};const auto v=io.readable(reg) ? io.read(reg) : UINT32_MAX;IOLockUnlock(c.lock);
++    return v;
++   };
++   waited=L::waitBufferActive(read,[](uint32_t us){IODelay(us);},ddi);
++   display13EDPOrderLast[0]=waited;if(waited>=L::BufferWaitUs)++display13EDPOrderLast[1];
++  }
++  uint8_t joined[1+L::MaxLanes];const auto count=L::join(held,bytes,length,joined);
++  const auto r=send(L::TrainingPatternSet,joined,count);
++  display13EDPOrderLast[2]=r;display13EDPLinkPublish();
++  return finish(r);
++ }
++ // Before the panel's link configuration, what Linux writes first: the
++ // receiver in D0 (three tries 1 ms apart, as intel_dp_set_power) and 8b/10b.
++ if(panel && L::startsLinkConfig(address,bytes,length)) {
++  uint8_t power=L::PowerD0,coding=L::Coding8b10b;
++  uint32_t powered=kIOReturnNotReady,tries=0;
++  while(tries<3 && (powered=wrapDisplay13WriteAUX(port,L::SetPower,&power,1))) {++tries;IOSleep(1);}
++  const auto coded=wrapDisplay13WriteAUX(port,L::ChannelCoding,&coding,1);
++  ++display13EDPLinkConfigs;display13EDPLinkLast[0]=powered;display13EDPLinkLast[1]=tries;display13EDPLinkLast[2]=coded;
++  display13EDPLinkPublish();
++ }
++ return finish(send(address,data,length));
+ }
+ uint32_t XE::wrapDisplay13I2CAUX(void *port,uint32_t command,uint32_t *packet,uint32_t length,uint8_t flag) {
+  auto &c=display13FBPower;if(!c.lock)return kIOReturnNotReady;
+diff --git a/tests/display13_edp_keep_route_fixture.cpp b/tests/display13_edp_keep_route_fixture.cpp
+index 4bb888b..e9689e4 100644
+--- a/tests/display13_edp_keep_route_fixture.cpp
++++ b/tests/display13_edp_keep_route_fixture.cpp
+@@ -11,8 +11,16 @@ unsigned sinkRead(void *,uint32_t address,void *data,uint32_t length){
+  for(uint32_t i=0;i<length;++i){const auto a=address+i;b[i]=a>=0x202 && a<0x208 ? status[a-0x202] : sink.dpcd[a];}
+  return 0;
+ }
+-// Neither the caps view nor the decision writes to the sink.
+-unsigned sinkWrite(void *,uint32_t,void *,uint32_t){assert(false);return 0;}
++// Neither the caps view nor the decision writes to the sink; the link
++// configuration scenarios let it, and can make one register fail.
++struct SinkWrites {bool allowed=false;uint32_t failing=UINT32_MAX;std::vector<std::pair<uint32_t,std::vector<uint8_t>>> log;} sinkWrites;
++unsigned sinkWrite(void *,uint32_t address,void *data,uint32_t length){
++ assert(!locked && sinkWrites.allowed);auto b=static_cast<uint8_t *>(data);
++ sinkWrites.log.push_back({address,std::vector<uint8_t>(b,b+length)});
++ if(address==sinkWrites.failing)return 0xE00002BCU;
++ for(uint32_t i=0;i<length;++i)sink.dpcd[address+i]=b[i];
++ return 0;
++}
+ // Samsung ATNA40CT01 (WEXEDPDPCD and the Linux i915 DPCD dump): receiver caps,
+ // SUPPORTED_LINK_RATES up to 5.4 Gbps, eDP 1.4b, and the link settings the
+ // firmware leaves: LINK_BW_SET 0x14 next to LINK_RATE_SET 3, two lanes with
+@@ -24,18 +32,22 @@ void sinkReset(){
+  memcpy(sink.dpcd+0x10,rates,16);sink.dpcd[0x700]=0x05;sink.dpcd[0x701]=0xfd;sink.dpcd[0x702]=0xff;sink.dpcd[0x703]=0x02;
+  sink.dpcd[0x100]=0x14;sink.dpcd[0x101]=0x82;sink.dpcd[0x115]=3;sink.dpcd[0x10A]=0x80;sink.dpcd[0x600]=1;
+ }
+-void edpSetup(Fixture &f,Map &map){
+- setup(f,map,0,0,2,10,true);auto &c=display13FBPower;state.display13FBAUXHooksReady=true;
++void edpSetup(Fixture &f,Map &map,bool panel=true){
++ setup(f,map,0,0,2,10,panel);auto &c=display13FBPower;state.display13FBAUXHooksReady=true;
+  state.display13AUXControllerSlot=reinterpret_cast<uintptr_t>(&c.controller);put(f.ctl,0xC30,c.lock);
+  for(unsigned n=0;n<6;++n)put(f.port,0x594+4*n,0x64010U+4*n);
+  state.orgDisplay13ReadAUX=reinterpret_cast<uintptr_t>(sinkRead);state.orgDisplay13WriteAUX=reinterpret_cast<uintptr_t>(sinkWrite);
+  f.port[0x11A]=1;f.port[0x118]=0;put(f.port,0x550,1U);
+  for(auto reg:{0x60544U,0x70008U,0x164280U,0x46010U,0x46014U,0x164284U,0x164288U,0x16428CU,0x164290U,0xC7200U,0xC7204U})map.regs[reg]=0;
+- map.regs[0x64000]=0x80;sinkReset();
++ map.regs[0x64000]=0x80;sinkReset();sinkWrites=SinkWrites{};display13EDPLink={};
++ display13EDPOrder={};display13EDPOrderLast[0]=display13EDPOrderLast[1]=0;display13EDPOrderLast[2]=UINT32_MAX;
++ testOnDelay()=nullptr;testDelayedUs()=0;
+ }
+ // getDPCDInfo and the link setup read the receiver caps, the extended caps,
+ // the rate table and the LINK_BW_SET they reuse. Under -wex-edp-keep every view
+-// is capped at HBR; otherwise the panel's values pass unchanged.
++// is capped at HBR; otherwise the panel's values pass unchanged. ASSR is never
++// offered, and TPS4 not next to TPS3: the panel equalizes with TPS3, as the
++// firmware trains it (kern_display13_edp_link.hpp).
+ void capsScenarios(bool keep,bool hook=true){
+  Fixture f(0,0,0);Map map;edpSetup(f,map);
+  // The decision hook is installed (any non-null original); without it the caps stay native.
+@@ -44,12 +56,152 @@ void capsScenarios(bool keep,bool hook=true){
+  assert(!XE::wrapDisplay13ReadAUX(f.port,0,caps,16) && !XE::wrapDisplay13ReadAUX(f.port,0x2200,ext,16));
+  assert(!XE::wrapDisplay13ReadAUX(f.port,0x10,rates,16) && !XE::wrapDisplay13ReadAUX(f.port,0x100,bw,2));
+  assert(caps[1]==(keep?0x0A:0x14) && ext[1]==(keep?0x0A:0x14) && bw[0]==(keep?0x0A:0x14) && bw[1]==0x82);
+- for(unsigned i=0;i<16;++i)if(i!=1)assert(caps[i]==sink.dpcd[i] && ext[i]==sink.dpcd[0x2200+i]);
++ assert(caps[0xD]==0x08 && ext[0xD]==0x08 && display13EDPLink.assrHidden==2 && !display13EDPLink.intervalMasked);
++ assert(caps[3]==0x41 && ext[3]==0x41 && display13EDPLink.tps4Hidden==2);
++ for(unsigned i=0;i<16;++i)if(i!=1 && i!=3 && i!=0xD)assert(caps[i]==sink.dpcd[i] && ext[i]==sink.dpcd[0x2200+i]);
+  for(unsigned i=0;i<16;++i)assert(rates[i]==(keep && i>=8 ? 0 : sink.dpcd[0x10+i]));
+  // Only the donor's view changes: the sink keeps its own values.
+- assert(sink.dpcd[0x1]==0x14 && sink.dpcd[0x100]==0x14);
++ assert(sink.dpcd[0x1]==0x14 && sink.dpcd[0x100]==0x14 && sink.dpcd[0xD]==0x09 && sink.dpcd[3]==0xc1);
+  assert(objectRefs.empty());
+ }
++// The donor's training pattern writes in the firmware's and Linux's order:
++// TRAINING_PATTERN_SET goes to the panel with the next TRAINING_LANEx_SET,
++// after the source sends the pattern; for clock recovery once the DDI buffer
++// the donor enabled is active.
++using LinkWrite=std::pair<uint32_t,std::vector<uint8_t>>;
++Map *orderMap=nullptr;unsigned orderActiveAfter=0;
++void orderBufferActive(unsigned us){if(us>=orderActiveAfter)orderMap->regs[0x64000]&=~0x80U;}
++void orderScenarios(unsigned &scenarios){
++ const auto record=[](){auto &d=IORegistryEntry::getRegistryRoot()->data;auto i=d.find("WEXEDPLink");
++  std::vector<uint32_t> r;if(i!=d.end()){r.resize(i->second.size()/4);memcpy(r.data(),i->second.data(),r.size()*4);}return r;};
++ uint8_t cr[1]={0x21},eq[1]={0x23},off[1]={0},lanes[4]={0,0,0,0},raised[4]={1,1,0,0},status[6];
++ // The donor's clock recovery and equalization over an active buffer.
++ {Fixture f(0,0,0);Map map;edpSetup(f,map);sinkWrites.allowed=true;map.regs[0x64000]=0x80000002;
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x102,cr,1) && sinkWrites.log.empty() && display13EDPOrder.held);
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x103,lanes,4));
++  assert((sinkWrites.log==std::vector<LinkWrite>{{0x102,{0x21,0,0,0,0}}}) && sink.dpcd[0x102]==0x21 && !testDelayedUs());
++  // Later passes write the lanes alone, and the status reads go straight out.
++  assert(!XE::wrapDisplay13ReadAUX(f.port,0x202,status,6) && !XE::wrapDisplay13WriteAUX(f.port,0x103,raised,4));
++  assert(sinkWrites.log.size()==2 && sinkWrites.log[1]==LinkWrite(0x103,{1,1,0,0}));
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x102,eq,1) && sinkWrites.log.size()==2);
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x103,raised,4) && sinkWrites.log[2]==LinkWrite(0x102,{0x23,1,1,0,0}));
++  // The end of training is not held.
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x102,off,1) && sinkWrites.log[3]==LinkWrite(0x102,{0}) && sinkWrites.log.size()==4);
++  const auto r=record();
++  assert(r.size()==15 && r[8]==2 && r[9]==2 && !r[10] && !r[11] && !r[12] && !r[13] && !r[14]);
++  ++scenarios;}
++ // Clock recovery waits for the buffer to leave idle, 10 us at a time; a
++ // buffer still idle after 10 ms gets the write anyway.
++ {Fixture f(0,0,0);Map map;edpSetup(f,map);sinkWrites.allowed=true;map.regs[0x64000]=0x80000082;
++  orderMap=&map;orderActiveAfter=370;testOnDelay()=orderBufferActive;
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x102,cr,1) && !XE::wrapDisplay13WriteAUX(f.port,0x103,lanes,4));
++  assert(testDelayedUs()==370 && sinkWrites.log.size()==1 && record()[12]==370 && !record()[13]);
++  testOnDelay()=nullptr;testDelayedUs()=0;map.regs[0x64000]=0x80000082;
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x102,cr,1) && !XE::wrapDisplay13WriteAUX(f.port,0x103,lanes,4));
++  assert(testDelayedUs()==10000 && sinkWrites.log.size()==2 && record()[12]==10000 && record()[13]==1);
++  // Equalization does not wait; a buffer that is off is not waited for.
++  testDelayedUs()=0;
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x102,eq,1) && !XE::wrapDisplay13WriteAUX(f.port,0x103,lanes,4) && !testDelayedUs());
++  map.regs[0x64000]=0x80;
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x102,cr,1) && !XE::wrapDisplay13WriteAUX(f.port,0x103,lanes,4) && !testDelayedUs());
++  assert(sinkWrites.log.size()==4 && sinkWrites.log[3]==LinkWrite(0x102,{0x21,0,0,0,0}));
++  ++scenarios;}
++ // A read before the lanes, a second pattern, the pattern cleared: the panel
++ // never misses a pattern the donor set, and sees only the last one.
++ {Fixture f(0,0,0);Map map;edpSetup(f,map);sinkWrites.allowed=true;map.regs[0x64000]=0x80000002;
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x102,cr,1) && !XE::wrapDisplay13ReadAUX(f.port,0x202,status,6));
++  assert((sinkWrites.log==std::vector<LinkWrite>{{0x102,{0x21}}}) && sink.statusReads==1 && display13EDPOrder.delivered==1);
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x102,cr,1) && !XE::wrapDisplay13WriteAUX(f.port,0x102,eq,1));
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x103,lanes,2) && sinkWrites.log[1]==LinkWrite(0x102,{0x23,0,0}));
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x102,cr,1) && !XE::wrapDisplay13WriteAUX(f.port,0x102,off,1));
++  assert(sinkWrites.log.size()==3 && sinkWrites.log[2]==LinkWrite(0x102,{0}) && display13EDPOrder.replaced==2);
++  ++scenarios;}
++ // A failed joined write fails the donor's TRAINING_LANEx_SET.
++ {Fixture f(0,0,0);Map map;edpSetup(f,map);sinkWrites.allowed=true;map.regs[0x64000]=0x80000002;sinkWrites.failing=0x102;
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x102,cr,1) && XE::wrapDisplay13WriteAUX(f.port,0x103,lanes,4)==0xE00002BCU);
++  assert(record()[14]==0xE00002BCU && !display13EDPOrder.held);
++  ++scenarios;}
++ sinkWrites=SinkWrites{};display13EDPOrder={};
++}
++// The panel's link training as the firmware and Linux run it
++// (kern_display13_edp_link.hpp): the donor's reads of the receiver caps, its
++// link configuration writes and the order of its training pattern writes.
++void linkScenarios(){
++ unsigned scenarios=0;
++ const auto record=[](){auto &d=IORegistryEntry::getRegistryRoot()->data;auto i=d.find("WEXEDPLink");
++  std::vector<uint32_t> r;if(i!=d.end()){r.resize(i->second.size()/4);memcpy(r.data(),i->second.data(),r.size()*4);}return r;};
++ // getDPCDInfo: the 16-byte caps keep the extended caps flag and show TPS3
++ // without TPS4; the EDP_CONFIGURATION_CAP / TRAINING_AUX_RD_INTERVAL pair
++ // shows interval 0 and no ASSR; TRAINING_AUX_RD_INTERVAL alone shows 0 too.
++ {Fixture f(0,0,0);Map map;edpSetup(f,map);state.orgDisplay13RegsNeedUpdate=1;
++  uint8_t caps[16],ext[16],pair[2],interval[1];
++  assert(!XE::wrapDisplay13ReadAUX(f.port,0,caps,16) && !XE::wrapDisplay13ReadAUX(f.port,0x2200,ext,16));
++  assert(caps[0xE]==0x80 && ext[0xE]==0x80 && caps[0xD]==0x08 && ext[0xD]==0x08);
++  assert(caps[2]==0xc2 && ext[2]==0xc2 && caps[3]==0x41 && ext[3]==0x41);
++  assert(!XE::wrapDisplay13ReadAUX(f.port,0xD,pair,2) && pair[0]==0x08 && pair[1]==0x00);
++  assert(!XE::wrapDisplay13ReadAUX(f.port,0xE,interval,1) && interval[0]==0x00);
++  assert(display13EDPLink.assrHidden==3 && display13EDPLink.intervalMasked==2);
++  assert(sink.dpcd[0xD]==0x09 && sink.dpcd[0xE]==0x80 && sink.dpcd[3]==0xc1);
++  // Published as soon as the view changes, before any link configuration.
++  auto r=record();assert(r.size()==15 && r[0]==2 && r[1]==3 && r[2]==2 && r[7]==2);
++  ++scenarios;}
++ // Without TPS4 the panel equalizes with unscrambled patterns and keeps ASSR;
++ // the interval is still read as 0.
++ {Fixture f(0,0,0);Map map;edpSetup(f,map);sink.dpcd[3]=sink.dpcd[0x2203]=0x41;
++  uint8_t caps[16],pair[2];
++  assert(!XE::wrapDisplay13ReadAUX(f.port,0,caps,16) && !XE::wrapDisplay13ReadAUX(f.port,0xD,pair,2));
++  assert(caps[0xD]==0x09 && pair[0]==0x09 && pair[1]==0x00 && !display13EDPLink.assrHidden && display13EDPLink.intervalMasked==1);
++  assert(caps[3]==0x41 && !display13EDPLink.tps4Hidden);
++  ++scenarios;}
++ // TPS4 in the extended caps alone counts for both copies.
++ {Fixture f(0,0,0);Map map;edpSetup(f,map);sink.dpcd[3]=0x41;
++  uint8_t ext[16],caps[16];
++  assert(!XE::wrapDisplay13ReadAUX(f.port,0x2200,ext,16) && !XE::wrapDisplay13ReadAUX(f.port,0,caps,16));
++  assert(ext[0xD]==0x08 && caps[0xD]==0x08 && display13EDPLink.assrHidden==2);
++  assert(ext[3]==0x41 && caps[3]==0x41 && display13EDPLink.tps4Hidden==1);
++  ++scenarios;}
++ // TPS4 without TPS3 stays: the donor equalizes with TPS4, as the firmware would.
++ {Fixture f(0,0,0);Map map;edpSetup(f,map);sink.dpcd[2]=sink.dpcd[0x2202]=0x82;
++  uint8_t caps[16],ext[16];
++  assert(!XE::wrapDisplay13ReadAUX(f.port,0,caps,16) && !XE::wrapDisplay13ReadAUX(f.port,0x2200,ext,16));
++  assert(caps[3]==0xc1 && ext[3]==0xc1 && !display13EDPLink.tps4Hidden && caps[0xD]==0x08);
++  ++scenarios;}
++ // The link configuration: D0 and 8b/10b, then the donor's LINK_BW_SET.
++ {Fixture f(0,0,0);Map map;edpSetup(f,map);sinkWrites.allowed=true;IORegistryEntry::getRegistryRoot()->data.erase("WEXEDPLink");
++  std::vector<uint32_t> r;sink.dpcd[0x600]=2;sink.dpcd[0x108]=0;const unsigned before=display13EDPLinkConfigs,slept=testSleptMs();
++  uint8_t link[2]={0x0A,0x82},pattern[1]={0x21};
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x100,link,2));
++  assert((sinkWrites.log==std::vector<LinkWrite>{{0x600,{1}},{0x108,{1}},{0x100,{0x0A,0x82}}}));
++  assert(sink.dpcd[0x600]==1 && sink.dpcd[0x108]==1 && display13EDPLinkConfigs==before+1 && testSleptMs()==slept);
++  r=record();assert(r.size()==15 && r[0]==2 && r[3]==before+1 && !r[4] && !r[5] && !r[6]);
++  // Other writes pass alone, including a block that stops short of 0x100; a
++  // held training pattern goes out before it.
++  uint8_t block[2]={0x00,0x00};
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x102,pattern,1) && sinkWrites.log.size()==3);
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0xFE,block,2));
++  assert(sinkWrites.log.size()==5 && sinkWrites.log[3]==LinkWrite(0x102,{0x21}) && sinkWrites.log[4]==LinkWrite(0xFE,{0,0}));
++  assert(display13EDPLinkConfigs==before+1 && display13EDPOrder.holds==1 && display13EDPOrder.delivered==1);
++  ++scenarios;}
++ // A receiver that refuses D0: three tries 1 ms apart, then the training goes on.
++ {Fixture f(0,0,0);Map map;edpSetup(f,map);sinkWrites.allowed=true;sinkWrites.failing=0x600;
++  const unsigned slept=testSleptMs();uint8_t link[2]={0x0A,0x82};
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x100,link,2));
++  assert(sinkWrites.log.size()==5 && sinkWrites.log[3]==LinkWrite(0x108,{1}) && sinkWrites.log[4]==LinkWrite(0x100,{0x0A,0x82}));
++  auto r=record();assert(r[4]==0xE00002BCU && r[5]==3 && !r[6] && testSleptMs()==slept+3);
++  ++scenarios;}
++ // Another port (an external DisplayPort sink on DDI A) keeps its caps and writes.
++ {Fixture f(0,0,0);Map map;edpSetup(f,map,false);sinkWrites.allowed=true;
++  uint8_t caps[16],pair[2],link[2]={0x0A,0x82},pattern[1]={0x21},lanes[4]={0,0,0,0};
++  assert(!XE::wrapDisplay13ReadAUX(f.port,0,caps,16) && !XE::wrapDisplay13ReadAUX(f.port,0xD,pair,2));
++  assert(caps[0xD]==0x09 && pair[0]==0x09 && pair[1]==0x80 && caps[3]==0xc1 && !display13EDPLink.tps4);
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x100,link,2) && sinkWrites.log.size()==1);
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x102,pattern,1) && !XE::wrapDisplay13WriteAUX(f.port,0x103,lanes,4));
++  assert((sinkWrites.log==std::vector<LinkWrite>{{0x100,{0x0A,0x82}},{0x102,{0x21}},{0x103,{0,0,0,0}}}) && !display13EDPOrder.holds);
++  ++scenarios;}
++ orderScenarios(scenarios);
++ sinkWrites=SinkWrites{};display13EDPLink={};
++ printf("PASS Display13 eDP link: interval 0, no ASSR and TPS3 in the donor's caps view, D0 and 8b/10b before the link configuration, training patterns after the source (%u scenarios)\n",scenarios);
++}
+ // The panel path the firmware lit: pipe A -> DDI A eDP SST x2, 8 bpc,
+ // 1920x1200 from the panel's EDID DTD (154.25 MHz, 1920+160 x 1200+36, sync
+ // 48/32, 8/8), and the donor's CRTCParams for the same mode.
+@@ -402,6 +554,7 @@ int main(int argc,char **argv){
+  capsScenarios(keep);
+  // A donor build the decision hook does not match keeps nothing: its caps stay native.
+  capsScenarios(keep,false);
++ linkScenarios();
+  if(keep){keepScenarios();blankScenarios();}else offScenario();
+  return 0;
+ }
+diff --git a/tests/display13_edp_keep_stubs.hpp b/tests/display13_edp_keep_stubs.hpp
+index 0983825..7542b80 100644
+--- a/tests/display13_edp_keep_stubs.hpp
++++ b/tests/display13_edp_keep_stubs.hpp
+@@ -1,4 +1,4 @@
+-// Kernel imports of kern_xe.cpp's -wex-edp-keep code for the extracted
++// Kernel imports of kern_xe.cpp's -wex-edp-keep and eDP link code for the extracted
+ // Display13 AUX/SST wrapper fixtures. Boot arguments are test-controlled and
+ // registry properties keep their bytes.
+ #ifndef DISPLAY13_EDP_KEEP_STUBS_HPP
+@@ -11,6 +11,7 @@
+ #include <string>
+ #include <vector>
+ #include "kern_display13_edp_keep.hpp"
++#include "kern_display13_edp_link.hpp"
+ inline std::set<std::string> &testKernelArguments() {static std::set<std::string> a;return a;}
+ inline bool checkKernelArgument(const char *name) {return testKernelArguments().count(name)!=0;}
+ struct TestRegistryRoot {
+@@ -27,4 +28,12 @@ inline std::vector<std::string> &testSyslog() {static std::vector<std::string> l
+ #define SYSLOG(module,fmt,...) testSyslog().push_back(fmt)
+ #endif
+ template<class T,size_t N> constexpr size_t arrsize(const T (&)[N]) {return N;}
++// The eDP link's SET_POWER retries sleep 1 ms apart; the fixtures count it.
++inline unsigned &testSleptMs() {static unsigned ms=0;return ms;}
++inline void IOSleep(unsigned ms) {testSleptMs()+=ms;}
++// The DDI buffer wait polls 10 us apart; the fixtures count it and can let
++// the buffer leave idle after some time.
++inline unsigned &testDelayedUs() {static unsigned us=0;return us;}
++inline void (*&testOnDelay())(unsigned) {static void (*hook)(unsigned)=nullptr;return hook;}
++inline void IODelay(unsigned us) {testDelayedUs()+=us;if(testOnDelay())testOnDelay()(testDelayedUs());}
+ #endif
+diff --git a/tests/display13_edp_link.cpp b/tests/display13_edp_link.cpp
+new file mode 100644
+index 0000000..b1cd1f4
+--- /dev/null
++++ b/tests/display13_edp_link.cpp
+@@ -0,0 +1,145 @@
++// The panel's link training as the firmware and Linux run it: the donor's view
++// of the receiver caps (training interval, ASSR, equalization pattern), the
++// start of its link configuration and the order of its training pattern writes.
++// Bytes are the Samsung ATNA40CT01's (IdeaPad Slim 5 14IAH8) as the donor
++// reads them.
++#include "kern_display13_edp_link.hpp"
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++using namespace Display13EDPLink;
++static const uint8_t panelCaps[16]={0x14,0x14,0xc2,0xc1,0,0,1,0xc0,2,0,0,0,0x3f,0x09,0x80,0};
++int main() {
++    unsigned cases=0;
++    // getDPCDInfo: the 16-byte caps keep the extended caps flag at 0x00E and
++    // show TPS3 without TPS4, the pair at 0x00D shows interval 0 and no ASSR,
++    // and so does the interval alone.
++    {
++        State s;uint8_t caps[16],ext[16],pair[2]={0x09,0x80},interval[1]={0x80};
++        memcpy(caps,panelCaps,16);memcpy(ext,panelCaps,16);
++        view(s,ReceiverCaps,caps,16);view(s,ExtendedCaps,ext,16);
++        assert(caps[0xE]==0x80 && ext[0xE]==0x80 && caps[0xD]==0x08 && ext[0xD]==0x08);
++        assert(caps[2]==0xc2 && caps[3]==0x41 && ext[3]==0x41 && s.tps3 && s.tps4 && s.tps4Hidden==2);
++        for(unsigned i=0;i<16;++i)if(i!=3 && i!=0xD)assert(caps[i]==panelCaps[i] && ext[i]==panelCaps[i]);
++        view(s,ConfigCap,pair,2);
++        assert(pair[0]==0x08 && pair[1]==0x00);
++        view(s,AuxReadInterval,interval,1);
++        assert(interval[0]==0x00 && s.assrHidden==3 && s.intervalMasked==2 && s.tps4);
++        ++cases;
++    }
++    // Only bit 7 of the interval goes: a real interval code (4 ms units) stays.
++    {
++        State s;uint8_t pair[2]={0x00,0x84},plain[2]={0x00,0x02};
++        view(s,ConfigCap,pair,2);view(s,ConfigCap,plain,2);
++        assert(pair[1]==0x04 && plain[1]==0x02 && s.intervalMasked==1);
++        ++cases;
++    }
++    // Without TPS4 ASSR stays; only bit 0 of 0x00D goes when it does.
++    {
++        State s;uint8_t caps[16],pair[2]={0x09,0x80};memcpy(caps,panelCaps,16);caps[3]=0x41;
++        view(s,ReceiverCaps,caps,16);view(s,ConfigCap,pair,2);
++        assert(!s.tps4 && !s.assrHidden && caps[0xD]==0x09 && pair[0]==0x09 && pair[1]==0x00);
++        State t;uint8_t all[16];memcpy(all,panelCaps,16);all[0xD]=0xFF;
++        view(t,ReceiverCaps,all,16);assert(all[0xD]==0xFE && all[3]==0x41);
++        ++cases;
++    }
++    // The GOP's equalization pattern: TPS4 goes only next to TPS3, from either
++    // copy, in any order; a panel without TPS3 keeps TPS4.
++    {
++        State s;uint8_t caps[16];memcpy(caps,panelCaps,16);caps[2]=0x82;
++        view(s,ReceiverCaps,caps,16);
++        assert(caps[3]==0xc1 && s.tps4 && !s.tps3 && !s.tps4Hidden && caps[0xD]==0x08);
++        State t;uint8_t lanes[1]={0xc2},spread[1]={0xc1},ext[16];memcpy(ext,panelCaps,16);ext[2]=0x82;
++        view(t,MaxLaneCount,lanes,1);view(t,MaxDownspread,spread,1);
++        assert(spread[0]==0x41 && t.tps4Hidden==1);
++        view(t,ExtendedCaps,ext,16);assert(ext[3]==0x41 && t.tps4Hidden==2);  // TPS3 already seen
++        ++cases;
++    }
++    // TPS4 in either copy, in any order, holds for both.
++    {
++        State s;uint8_t ext[16],caps[16];memcpy(ext,panelCaps,16);memcpy(caps,panelCaps,16);caps[3]=0x41;
++        view(s,ExtendedCaps,ext,16);view(s,ReceiverCaps,caps,16);
++        assert(s.tps4 && s.assrHidden==2 && ext[0xD]==0x08 && caps[0xD]==0x08);
++        State t;uint8_t tps[1]={0xc1},cap[1]={0x09};
++        view(t,0x2203,tps,1);view(t,0x220D,cap,1);assert(t.tps4 && cap[0]==0x08);
++        ++cases;
++    }
++    // Reads around these bytes, short reads and missing buffers change nothing
++    // else: the caps up to 0x00C lose TPS4 only.
++    {
++        State s;s.tps4=true;
++        uint8_t head[13];memcpy(head,panelCaps,13);view(s,ReceiverCaps,head,13);
++        assert(head[3]==0x41 && !memcmp(head,panelCaps,3) && !memcmp(head+4,panelCaps+4,9));
++        assert(!s.assrHidden && !s.intervalMasked && s.tps4Hidden==1);
++        uint8_t status[6]={0x77,0,0x81,0,0,0};const uint8_t before[6]={0x77,0,0x81,0,0,0};
++        view(s,0x202,status,6);assert(!memcmp(status,before,6));
++        uint8_t span[4]={0x3f,0x09,0x80,0};view(s,0x00C,span,4);  // keeps the flag
++        assert(span[1]==0x08 && span[2]==0x80 && !s.intervalMasked);
++        view(s,ConfigCap,nullptr,2);uint8_t one[1]={0x80};view(s,AuxReadInterval,one,0);
++        assert(one[0]==0x80);
++        ++cases;
++    }
++    // The link configuration starts with the donor's LINK_BW_SET write, alone,
++    // with the lane count or inside a block; nothing else starts it.
++    {
++        const uint8_t bw[1]={0x0A},link[2]={0x0A,0x82},block[4]={0,0x0A,0x82,0},pattern[1]={0x21};
++        assert(startsLinkConfig(LinkBWSet,bw,1) && startsLinkConfig(LinkBWSet,link,2) && startsLinkConfig(0xFF,block,4));
++        assert(!startsLinkConfig(0x101,link,1) && !startsLinkConfig(0x102,pattern,1) && !startsLinkConfig(0xFE,block,2));
++        assert(!startsLinkConfig(LinkBWSet,nullptr,1) && !startsLinkConfig(LinkBWSet,bw,0));
++        assert(!startsLinkConfig(ChannelCoding,bw,1) && !startsLinkConfig(SetPower,bw,1));
++        ++cases;
++    }
++    // Training pattern order: the donor's clock recovery and equalization.
++    // TRAINING_PATTERN_SET is held and goes with the next TRAINING_LANEx_SET.
++    {
++        Order o;const uint8_t cr[1]={0x21},eq[1]={0x23},tps4[1]={0x07},lanes[4]={0,0,0,0},off[1]={0};
++        uint8_t out[1+MaxLanes];
++        assert(write(o,TrainingPatternSet,cr,1)==Step::Hold && o.held && o.pattern==0x21 && clockRecovery(o.pattern));
++        assert(write(o,TrainingLaneSet,lanes,4)==Step::Join && !o.held);
++        assert(join(o.pattern,lanes,4,out)==5 && out[0]==0x21 && !out[1] && !out[4]);
++        assert(write(o,TrainingLaneSet,lanes,4)==Step::Pass && read(o)==Step::Pass);
++        assert(write(o,TrainingPatternSet,eq,1)==Step::Hold && !clockRecovery(o.pattern));
++        assert(write(o,TrainingLaneSet,lanes,2)==Step::Join && join(o.pattern,lanes,2,out)==3 && out[0]==0x23);
++        assert(write(o,TrainingPatternSet,tps4,1)==Step::Hold && !clockRecovery(o.pattern));
++        assert(write(o,TrainingLaneSet,lanes,1)==Step::Join);
++        assert(write(o,TrainingPatternSet,off,1)==Step::Pass && !o.held);  // the end of training goes out
++        assert(o.holds==3 && o.joined==3 && !o.delivered && !o.replaced);
++        ++cases;
++    }
++    // Any other access delivers the held write first; another
++    // TRAINING_PATTERN_SET, alone or in a block, replaces it.
++    {
++        Order o;const uint8_t cr[1]={0x21},eq[1]={0x23},link[2]={0x0A,0x82},block[3]={0x21,0,0},five[5]={};
++        write(o,TrainingPatternSet,cr,1);
++        assert(read(o)==Step::Deliver && !o.held && o.delivered==1 && read(o)==Step::Pass);
++        write(o,TrainingPatternSet,cr,1);assert(write(o,LinkBWSet,link,2)==Step::Deliver && o.delivered==2);
++        write(o,TrainingPatternSet,cr,1);assert(write(o,TrainingPatternSet,eq,1)==Step::Hold && o.pattern==0x23 && o.replaced==1);
++        assert(write(o,0x101,block,3)==Step::Pass && o.replaced==2 && !o.held);         // covers 0x102
++        write(o,TrainingPatternSet,cr,1);assert(write(o,TrainingLaneSet,five,5)==Step::Deliver);  // too long to join
++        write(o,TrainingPatternSet,cr,1);assert(write(o,0x104,five,2)==Step::Deliver);
++        write(o,TrainingPatternSet,cr,1);assert(write(o,TrainingLaneSet,nullptr,4)==Step::Deliver);
++        assert(write(o,TrainingPatternSet,block,3)==Step::Pass && !o.held);               // a block is not held
++        assert(write(o,TrainingPatternSet,nullptr,1)==Step::Pass && write(o,TrainingPatternSet,cr,0)==Step::Pass);
++        uint8_t out[1+MaxLanes];
++        assert(!join(0x21,five,5,out) && !join(0x21,nullptr,2,out) && !join(0x21,five,0,out));
++        ++cases;
++    }
++    // intel_wait_ddi_buf_active: an enabled, idle buffer is polled 10 us apart
++    // for at most 10 ms; an active, disabled or unreadable one is not waited for.
++    {
++        uint32_t reg=0x80000082,activeAfter=250,waited=0;std::vector<uint32_t> reads;
++        const auto rd=[&](uint32_t r){reads.push_back(r);return reg;};
++        const auto delay=[&](uint32_t us){waited+=us;if(waited>=activeAfter)reg&=~BufferIdle;};
++        assert(waitBufferActive(rd,delay,0)==250 && waited==250 && reads.front()==0x64000);
++        reads.clear();reg=0x80000082;waited=0;activeAfter=UINT32_MAX;
++        assert(waitBufferActive(rd,delay,1)==BufferWaitUs && waited==BufferWaitUs && reads.front()==0x64100);
++        assert(reads.size()==BufferWaitUs/BufferPollUs+1);
++        for(uint32_t v:{0x80000002U,0x00000080U,UINT32_MAX}) {
++            reg=v;waited=0;assert(!waitBufferActive(rd,delay,0) && !waited);
++        }
++        ++cases;
++    }
++    printf("PASS Display13 eDP link decisions (%u cases)\n",cases);
++    return 0;
++}

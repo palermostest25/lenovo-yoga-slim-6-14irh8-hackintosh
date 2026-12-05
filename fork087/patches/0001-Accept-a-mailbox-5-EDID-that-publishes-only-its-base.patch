@@ -1,0 +1,87 @@
+From acc628a44a0c83061bdf784a031e14e4bc89de77 Mon Sep 17 00:00:00 2001
+From: nickk19 <nikko8204@gmail.com>
+Date: Thu, 26 Nov 2026 13:54:31 +0000
+Subject: [PATCH 1/9] Accept a mailbox 5 EDID that publishes only its base
+ block
+
+The mailbox 5 header counts the valid 128-byte EDID blocks. The firmware
+of the Lenovo IdeaPad Slim 5 14IAH8 (Alder Lake-P) declares one block for
+an EDID that announces a CTA extension; both blocks pass their checksums.
+panelEDID required the header to match the extension count, dropped the
+identity, and with VBT panel type 0xFF and profiles that disagree the
+panel was discarded: no internal panel route, the firmware image stayed
+and nothing was accelerated.
+
+The base block carries the complete product ID, which is all the PnP
+lookup consumes. Validate every declared block and reject a header that
+declares more blocks than the EDID announces. On that firmware the
+mailbox EDID (LEN 88AC) now selects VBT profile 2.
+
+tests/firmware_panel_identity.cpp covers the base-block header, an
+undeclared and a declared extension, and a header larger than the EDID.
+
+Tested on the IdeaPad Slim 5 14IAH8 with macOS Tahoe 26.7.3:
+WhateverXeFirmwarePanel reports VBT profile 2 and WEX drives the panel.
+---
+ WhateverXe/kern_vbt.hpp           |  6 +++++-
+ tests/README.md                   |  2 +-
+ tests/firmware_panel_identity.cpp | 10 ++++++++++
+ 3 files changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/WhateverXe/kern_vbt.hpp b/WhateverXe/kern_vbt.hpp
+index 5153dd6..ccd9544 100644
+--- a/WhateverXe/kern_vbt.hpp
++++ b/WhateverXe/kern_vbt.hpp
+@@ -88,13 +88,17 @@ struct Ports {
+ };
+ // Mailbox 5 contains up to two complete EDID blocks. Only the product ID is
+ // consumed, but validate the advertised EDID before using it as panel identity.
++// The header counts the valid blocks. Some firmware publishes only the base
++// block of an EDID that announces an extension; the base block still carries
++// the complete product ID. Validate every declared block, and reject a header
++// that declares more blocks than the EDID announces.
+ inline const uint8_t *panelEDID(const void *data,size_t size) {
+     const auto b=static_cast<const uint8_t *>(data);
+     if(!b || size<8192 || !(u32(b+0x58)&0x10))return nullptr;
+     const auto blocks=u32(b+0x1c00)&3;
+     const auto e=b+0x1c04;
+     const uint8_t signature[]={0,255,255,255,255,255,255,0};
+-    if(!blocks || blocks>2 || memcmp(e,signature,8) || e[126]+1!=blocks || !(e[20]&0x80))return nullptr;
++    if(!blocks || blocks>2 || memcmp(e,signature,8) || e[126]+1U<blocks || !(e[20]&0x80))return nullptr;
+     for(unsigned n=0;n<blocks;++n) {
+         uint8_t sum=0;for(unsigned i=0;i<128;++i)sum+=e[128*n+i];
+         if(sum)return nullptr;
+diff --git a/tests/README.md b/tests/README.md
+index 444ccea..d8f1f62 100644
+--- a/tests/README.md
++++ b/tests/README.md
+@@ -317,7 +317,7 @@ The registry contract checks that newly added scripts are not silently omitted.
+ | --- | --- | --- |
+ | `compat_exports.py` | Fixed `c004fc1a` donor imports, native DSB caller/field producers, mapped-memory extent, contiguous Gen12 PTE address encoding, DSB manager dispatch and zero-success return | Compiles the complete Compat translation unit with kernel/IOKit boundary mocks, retaining export asm names. Executes MMIO, DSB allocation/zeroing/PTE installation/publication, failure/retry, clock and lifecycle. Hardware DMA, the system mapper and actual DSB queue execution are outside this check |
+ | Graphics activation (`compat_exports.py`, `host_publication.py`) | Either component alone must preserve firmware graphics; native drivers may start only with an active, compatible WEX plugin. Activation ABI 1 is a runtime registry token, independent of EFI/AuxKC linking | Executes the actual accepted pluginStart body, token publisher and complete Compat start consumer. Missing, malformed and incompatible tokens reject start. The early callback may copy read-only firmware facts after PCI publication; it must not initialize/configure the GPU. Actual host dispatch ignores unrelated notifications until a Graphics image arrives, then initializes once. Lilu's shouldLoad decision, OSKext dependency failure propagation, AuxKC construction and GOP scanout require separate loader/hardware validation |
+-| `firmware_readout.py`, `firmware_panel_identity.cpp` | Intel OpRegion mailbox 5 and Linux v6.12 `intel_bios.c` BDB 41/42 PNP identity: exact-date match precedes an undated match; no blind profile-zero fallback. Identical child records have the same ownership; conflicting records do not | Actual early acquisition, inline/external VBT, owner cache, wiring, PPS delay and PWM consumers. Explicit indices and LFP2 are retained. Equivalent consumed facts remain usable without claiming an index; divergent candidates, malformed pointers/EDID and conflicting children cannot supply panel routing. Mapping and MMIO are modeled. Snapshot loss, foreign ownership and disconnected EDID mutations fail. Physical mailbox availability and output remain hardware boundaries |
++| `firmware_readout.py`, `firmware_panel_identity.cpp` | Intel OpRegion mailbox 5 and Linux v6.12 `intel_bios.c` BDB 41/42 PNP identity: exact-date match precedes an undated match; no blind profile-zero fallback. Identical child records have the same ownership; conflicting records do not | Actual early acquisition, inline/external VBT, owner cache, wiring, PPS delay and PWM consumers. Explicit indices and LFP2 are retained. Equivalent consumed facts remain usable without claiming an index; divergent candidates, malformed pointers/EDID and conflicting children cannot supply panel routing. A header that publishes only the base block of an EDID announcing an extension still supplies its identity; every declared block is checksummed and a header that declares more blocks than the EDID announces fails. Mapping and MMIO are modeled. Snapshot loss, foreign ownership and disconnected EDID mutations fail. Physical mailbox availability and output remain hardware boundaries |
+ | ADL-S initial panel mode (`adls_panel_pwm.py`) | Fixed donor reset starts Combo mode0 before mode1 publication. The bound internal panel, controller/access association and PG1 witness independently establish PWM ownership | Production LightUpEDP wrapper captures PWM in mode0/1, then delegates once. Native mode checks the reset producer and executes the PWM tail for the first mode0 cycle and subsequent mode1 cycles. Restoring mode1-only admission fails semantically. No claim of a complete ADL-S cold engine reset or physical panel training |
+ | Deferred Display13 clock (`display13_training_frontend.py`) | Exact donor stop caller defers clock removal until DDI buffer/transcoder stop. Reentry with the same owner/value is the same pending operation | Actual deferred request and stop consumer with the real power bridge and mocked MMIO. Identical repetition stays pending without a fault; conflicting values stay suppressed without overwriting the request; running DDI prevents clock removal. Physical disable timing remains outside the model |
+ | `compat_producer.py` | Immutable ABI3 binding and port modes from the exact donor/Compat contract. Legacy ABI3 rejects a nonzero Alt mask | Real WEX bind, port state, direct HAL mode and both HPD dispatchers. A mixed eDP/TC board retains its panel path when a TC hook is absent and uses the same pinned provider after the TC path becomes available. A pre-Alt provider gets the representable subset. Complete Compat is executed. Native state/HPD leaves, hook installation and hardware are boundaries |
+diff --git a/tests/firmware_panel_identity.cpp b/tests/firmware_panel_identity.cpp
+index 62580a2..5c84801 100644
+--- a/tests/firmware_panel_identity.cpp
++++ b/tests/firmware_panel_identity.cpp
+@@ -51,6 +51,16 @@ int main(){
+   ambiguous.op[0x1c00]=0;assert(parseInput(ambiguous).panel.valid);
+   for(unsigned off:{0U,8U,20U,126U,127U}){auto bad=f;bad.op[0x1c04+off]^=1;assert(!parseInput(bad).panel.valid && parseInput(bad).hdmi(3).hdmi==2);}
+   for(unsigned blocks:{0U,2U,3U}){auto bad=f;bad.op[0x1c00]=blocks;assert(!parseInput(bad).panel.valid);}
++  // The mailbox header counts valid blocks. Firmware may publish only the base
++  // block of an EDID that announces an extension: its product ID still selects
++  // the profile for the PPS and wiring consumers. An undeclared block is not
++  // consumed; a declared extension must pass its own checksum.
++  auto extended=f;extended.op[0x1c04+126]=1;extended.edidChecksum();
++  assert(parseInput(extended).panel.type==9 && display13Fixed(parseInput(extended),0x7b,Family::AlderLakeP).panel==1);
++  extended.op[0x1c04+128]=2;assert(parseInput(extended).panel.type==9);
++  extended.op[0x1c00]=2;assert(!parseInput(extended).panel.valid && parseInput(extended).hdmi(3).hdmi==2);
++  extended.op[0x1c04+255]=uint8_t(-2);assert(parseInput(extended).panel.type==9);
++  extended.op[0x1c04+126]=0;extended.edidChecksum();assert(!parseInput(extended).panel.valid);
+   auto bad=f;bad.vbt[f.data+36]=0;assert(!parseInput(bad).panel.valid);
+   if(ptr)for(unsigned off:{0U,1U,3U,6U,7U,9U,10U,144U}){bad=f;bad.vbt[f.ptr+off]^=1;assert(!parseInput(bad).panel.valid);}
+   for(size_t n=0;n<f.vbt.size();++n)assert(!parse(f.vbt.data(),n,Family::AlderLakeP).valid());

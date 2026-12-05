@@ -1,0 +1,75 @@
+name: Build and publish OLED fork on 0.8.7
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: b00t0x/WhateverXe
+          ref: 9092eb48c4865df1136d5f472339ae5c8c735e5c
+          path: fork087-work
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: acidanthera/MacKernelSDK
+          ref: 05094e5e88cec7caedbfb35e8449ed0db94bf95b
+          path: fork087-work/MacKernelSDK
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: acidanthera/Lilu
+          ref: e4748cc081bf060302c7d3c44a643ce1d11b7e1d
+          path: fork087-work/dependencies/Lilu
+          persist-credentials: false
+      - name: Apply exact fork commits and prepare dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C fork087-work config user.name 'Yoga OLED build'
+          git -C fork087-work config user.email 'build@localhost'
+          git -C fork087-work am "$GITHUB_WORKSPACE"/fork087/patches/*.patch
+          actual=$(git -C fork087-work rev-parse 'HEAD^{tree}')
+          test "$actual" = 1e9723c31de47a5174c97250edeb6fbdc938bad2
+          mkdir -p fork087-work/Lilu.kext/Contents/Resources
+          ln -s "$GITHUB_WORKSPACE/fork087-work/dependencies/Lilu/Lilu/Headers" fork087-work/Lilu.kext/Contents/Resources/Headers
+          ln -s "$GITHUB_WORKSPACE/fork087-work/dependencies/Lilu/Lilu/Library" fork087-work/Lilu.kext/Contents/Resources/Library
+      - name: Fetch exact non-redistributed Tahoe donor
+        shell: bash
+        run: |
+          curl -fLsS --proto '=https' 'https://raw.githubusercontent.com/b00t0x/WhateverXe-Graphics/85767abfcebaa200b4fee22a1a198d08c9bdb1b0/payloads/Tahoe/Library/Extensions/AppleIntelTGLGraphicsFramebuffer.kext/Contents/MacOS/AppleIntelTGLGraphicsFramebuffer' -o /tmp/TahoeFramebuffer
+          python3 -c "import hashlib; assert hashlib.sha256(open('/tmp/TahoeFramebuffer','rb').read()).hexdigest() == '115a4616e862228a8c82df6e52ba41ac02b9750f116352ff3575aadcc950888e'"
+      - name: Run CPU suite and exact-donor hook replay
+        working-directory: fork087-work
+        run: python3 tools/test.py --donor /tmp/TahoeFramebuffer --require display13_edp_keep_route --output yoga-tests --jobs 4
+      - name: Build RELEASE
+        working-directory: fork087-work
+        run: python3 tools/build.py --release --output yoga-build
+      - name: Package complete EFI and manual kext swap
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 graphics-preview/build.py
+          curl -fLsS --proto '=https' https://github.com/acidanthera/OpenCorePkg/releases/download/1.0.8/OpenCore-1.0.8-RELEASE.zip -o /tmp/oc.zip
+          python3 -c "import hashlib; assert hashlib.sha256(open('/tmp/oc.zip','rb').read()).hexdigest() == '2011e8b7216ecb2645d97ea710df965947edd406846e92050b9bc4190be6d27b'"
+          unzip -q /tmp/oc.zip 'Utilities/ocvalidate/ocvalidate' -d /tmp/oc
+          mkdir validator
+          cp /tmp/oc/Utilities/ocvalidate/ocvalidate validator/ocvalidate
+          chmod +x validator/ocvalidate
+          python3 fork087/package.py --source fork087-work --build fork087-work/yoga-build --tests fork087-work/yoga-tests
+          (cd dist && shasum -a 256 -c OLED-SHA256SUMS.txt)
+      - name: Publish new OLED prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          tag="v0.8.7-yoga-oled.run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" dist/Lenovo-Yoga-OLED-0.8.7-Full-EFI.zip dist/WhateverXe-0.8.7-Yoga-OLED-Kext.zip dist/WhateverXe-Yoga-OLED-source.zip dist/OLED-SHA256SUMS.txt --target "$GITHUB_SHA" --prerelease --latest=false --title 'OLED fork fixes on 0.8.7 — complete EFI for Graphics 0.4.6' --notes-file fork087/README-FIRST.md

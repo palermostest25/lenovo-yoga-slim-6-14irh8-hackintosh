@@ -1,0 +1,17 @@
+{
+  "version": "0.8.7-yoga-oled.1",
+  "base_repository": "b00t0x/WhateverXe",
+  "base_commit": "9092eb48c4865df1136d5f472339ae5c8c735e5c",
+  "fork_repository": "instinct457/WhateverXe",
+  "fork_branch": "display13-edp-keep-086",
+  "fork_commit": "a4ee009885ddd99617ad4d21c801107b5be2c106",
+  "fork_code_commits": ["60c18dbc81dde62b9e9e34a9e2b8754dad43a4f2", "9b7c923eb720505c8fda95edeb07713c98f5128a", "d53caf36181c2a8932a904d891093c34b80f4fbd", "aa13a8f8380768867ced5688e3ff728769919118", "d488f490bcf66a8d137ab277830e1d373d51eb48", "586f0be2f208dc828c1ecdf87ea67c739f783154", "280b6af2da213e13bd53e0d086b83a60816cb53f", "07a558bc32427671cebdfc60c9021fc0fa62ca54", "33818aab328c61360b91058eacf6cae14f19fe48"],
+  "expected_source_tree": "1e9723c31de47a5174c97250edeb6fbdc938bad2",
+  "lilu_commit": "e4748cc081bf060302c7d3c44a643ce1d11b7e1d",
+  "sdk_commit": "05094e5e88cec7caedbfb35e8449ed0db94bf95b",
+  "graphics_version": "0.4.6",
+  "graphics_commit": "85767abfcebaa200b4fee22a1a198d08c9bdb1b0",
+  "framebuffer_sha256": "115a4616e862228a8c82df6e52ba41ac02b9750f116352ff3575aadcc950888e",
+  "framebuffer_git_blob": "2fb32ceff542e98e82fcb433c70c93a05f8511bb",
+  "hardware_tested": false
+}

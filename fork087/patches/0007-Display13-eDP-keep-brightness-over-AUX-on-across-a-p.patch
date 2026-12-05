@@ -1,0 +1,539 @@
+From 970048f222078e594410ab735ff2b6fe45d1c52f Mon Sep 17 00:00:00 2001
+From: nickk19 <nikko8204@gmail.com>
+Date: Sun, 15 Nov 2026 14:35:21 +0000
+Subject: [PATCH 7/9] Display13 eDP: keep brightness over AUX on across a power
+ loss
+
+The Intel TCON brightness interface (DPCD 0x340-0x35F) is offered to a
+source that wrote Intel's OUI (00 aa 01) to SOURCE_OUI. The firmware
+writes the OUI, waits for the interface, turns it on (0x344 bit 4) and
+sets the level in nits at 0x354. The donor writes Apple's source
+identification there and drives only the PWM. A panel that lost power
+comes back with 0x344 = 0, ignores the level at 0x354 and stays dark.
+
+When the firmware left the interface on under Intel's OUI (read at the
+donor's first read of the receiver caps), WEX keeps Intel's OUI on the
+panel: before the link configuration, as Linux does before SET_POWER D0,
+and in place of the donor's source identification, written only when the
+panel does not have it (intel_dp_init_source_oui). After the panel trains
+it waits up to 200 ms for the interface, as the GOP does, and turns it
+back on; a level that came back 0 gets the last one read from the panel,
+or the firmware's, with Linux's four-byte write. 0x344 bit 7, SDP
+override, is set when the panel offers SDP colorimetry (0x341 bit 6) and
+cleared otherwise, as intel_dp_aux_fill_hdr_tcon_params does on Gen11
+and later.
+
+WEXEDPBacklight records the firmware's state, the last level read, the
+restores and the OUI writes. tests/display13_edp_link.cpp covers the
+decisions; display13_edp_keep_route and display13_training_frontend cover
+the AUX wrappers and the call after a successful training.
+---
+ WhateverXe/kern_display13_edp_link.hpp     |  73 +++++++++++++++
+ WhateverXe/kern_xe.cpp                     |  86 ++++++++++++++++-
+ WhateverXe/kern_xe.hpp                     |   2 +
+ tests/display13_boot_handoff.py            |   2 +
+ tests/display13_edp_keep_route.py          |   2 +-
+ tests/display13_edp_keep_route_fixture.cpp | 103 ++++++++++++++++++++-
+ tests/display13_edp_link.cpp               |  47 ++++++++++
+ tests/display13_training_frontend.py       |   7 ++
+ 8 files changed, 316 insertions(+), 6 deletions(-)
+
+diff --git a/WhateverXe/kern_display13_edp_link.hpp b/WhateverXe/kern_display13_edp_link.hpp
+index ad31401..1bfc5ef 100644
+--- a/WhateverXe/kern_display13_edp_link.hpp
++++ b/WhateverXe/kern_display13_edp_link.hpp
+@@ -40,6 +40,30 @@
+ // holds the donor's TRAINING_PATTERN_SET and sends it with the next
+ // TRAINING_LANEx_SET, as Linux does. Any other access to the panel first
+ // delivers the held write; a new TRAINING_PATTERN_SET replaces it.
++//
++// Brightness over AUX. The Intel TCON brightness interface (0x340-0x35F) is
++// Intel's: the panel offers it to a source that wrote Intel's OUI (00 aa 01)
++// to SOURCE_OUI (0x300). The GOP writes the OUI, waits until the panel
++// advertises the interface (0x340 version 1 or later, 0x341 bit 4 nits,
++// 0x342 bit 0 SDR brightness over AUX), turns it on (0x344 bit 4,
++// INTEL_EDP_HDR_TCON_BRIGHTNESS_AUX_ENABLE) and sets the level in nits at
++// 0x354. Linux writes the OUI before every SET_POWER D0 and does the rest when
++// it enables the backlight (intel_dp_init_source_oui,
++// intel_dp_aux_hdr_enable_backlight), and writes the OUI only when the panel
++// does not have it already, since writing it can clear the panel's state.
++// The donor writes Apple's source identification there and drives the PWM
++// only. A panel that lost power (a system sleep) comes back with 0x344 = 0,
++// ignores the level at 0x354 and stays dark.
++// When the firmware left the interface on under Intel's OUI, WEX keeps
++// Intel's OUI on the panel: before the link configuration, as Linux, and in
++// place of the donor's source identification. After the panel trains it waits
++// for the interface as the GOP and turns it back on; a level that came back 0
++// gets the last one read from the panel, or the firmware's.
++// Linux also sets SDP override (0x344 bit 7) when the panel offers SDP
++// colorimetry (0x341 bit 6) and the source has the gamut metadata DIP (Gen11
++// and later), and clears it otherwise (intel_dp_aux_fill_hdr_tcon_params).
++// WEX sets 0x344 after the panel trains as Linux does. The ATNA40CT01 offers
++// it and powers up with 0x344 = 0x90; the GOP leaves 0x10.
+ #ifndef kern_display13_edp_link_hpp
+ #define kern_display13_edp_link_hpp
+ #include <stdint.h>
+@@ -134,6 +158,55 @@ inline uint32_t join(uint8_t pattern,const uint8_t *lanes,uint32_t length,uint8_
+ // Clock recovery (TPS1) starts once the DDI buffer is active.
+ inline bool clockRecovery(uint8_t pattern) {return (pattern&PatternMask)==PatternTPS1;}
+ 
++// Brightness over AUX.
++constexpr uint32_t SourceOUI=0x300, SourceOUILength=3, IntelCaps=0x340, IntelControl=0x344, IntelNits=0x354;
++constexpr uint8_t IntelOUI[SourceOUILength]={0x00,0xAA,0x01};
++constexpr uint8_t IntelNitsCap=0x10, IntelSdrAuxCap=0x01, IntelAuxEnable=0x10;
++constexpr uint8_t IntelSdpColorimetryCap=0x40, IntelSdpOverrideAux=0x80; // 0x341 bit 6, 0x344 bit 7
++constexpr uint32_t CapsWaitMs=200;  // The GOP's wait for the interface, 1 ms apart.
++struct Backlight {
++    bool known {};              // The firmware's state was read.
++    bool firmwareAux {};        // The firmware left brightness over AUX on, under Intel's OUI, with the caps for it.
++    bool firmwareOUI {};        // The firmware left Intel's OUI.
++    uint8_t firmwareControl {}; // 0x344 as the firmware left it.
++    uint16_t firmwareNits {};   // 0x354/0x355 as the firmware left it.
++    uint16_t lastNits {};       // The last level other than 0 read from the panel since.
++};
++inline bool intelOUI(const uint8_t *oui) {return oui && oui[0]==IntelOUI[0] && oui[1]==IntelOUI[1] && oui[2]==IntelOUI[2];}
++inline bool interface(const uint8_t *caps) {return caps[0]>=1 && (caps[1]&IntelNitsCap) && (caps[2]&IntelSdrAuxCap);}
++// The firmware's state: 0x300-0x302, 0x340-0x344 and 0x354-0x355 at the first reads of the panel.
++inline void firmware(Backlight &b,const uint8_t (&oui)[SourceOUILength],const uint8_t (&caps)[5],const uint8_t (&nits)[2]) {
++    b.known=true;b.firmwareOUI=intelOUI(oui);b.firmwareControl=caps[4];b.firmwareNits=uint16_t(nits[0]|nits[1]<<8);
++    b.firmwareAux=b.firmwareOUI && interface(caps) && (caps[4]&IntelAuxEnable);
++}
++// A completed read of the panel: the level it reports, while it has one.
++inline void level(Backlight &b,uint32_t address,const uint8_t *data,uint32_t length) {
++    if(!b.firmwareAux || !data || address>IntelNits || IntelNits+1-address>=length)return;
++    const uint16_t nits=uint16_t(data[IntelNits-address]|data[IntelNits+1-address]<<8);
++    if(nits)b.lastNits=nits;
++}
++// A donor write to the panel that covers SOURCE_OUI: kept off the panel while
++// WEX keeps Intel's OUI there.
++inline bool replacesOUI(const Backlight &b,uint32_t address,uint32_t length) {
++    return b.firmwareAux && length && address<SourceOUI+SourceOUILength && address+length>SourceOUI;
++}
++// After the panel trained, with 0x344, the level and 0x341 as the panel
++// reports them: the level to write first (Linux's four-byte write, delay and
++// steps 0), then 0x344 with brightness over AUX on and SDP override as Linux
++// sets it.
++struct Restore {bool level {};bool control {};uint8_t nits[4] {};uint8_t controlValue {};};
++inline Restore restore(const Backlight &b,uint8_t control,uint16_t nits,uint8_t caps1=0) {
++    Restore r;
++    if(!b.firmwareAux)return r;
++    uint8_t wanted=uint8_t((control|IntelAuxEnable)&~IntelSdpOverrideAux);
++    if(caps1&IntelSdpColorimetryCap)wanted|=IntelSdpOverrideAux;
++    if(wanted==control)return r;
++    r.control=true;r.controlValue=wanted;
++    const uint16_t level=b.lastNits ? b.lastNits : b.firmwareNits;
++    if(!(control&IntelAuxEnable) && !nits && level) {r.level=true;r.nits[0]=uint8_t(level);r.nits[1]=uint8_t(level>>8);}
++    return r;
++}
++
+ // DDI_BUF_CTL: enabled, and idle until the buffer is active.
+ constexpr uint32_t BufferEnable=1U<<31, BufferIdle=1U<<7, BufferWaitUs=10000, BufferPollUs=10;
+ constexpr uint32_t bufferControl(uint32_t ddi) {return 0x64000+0x100*ddi;}
+diff --git a/WhateverXe/kern_xe.cpp b/WhateverXe/kern_xe.cpp
+index 1ffd257..3bd4570 100644
+--- a/WhateverXe/kern_xe.cpp
++++ b/WhateverXe/kern_xe.cpp
+@@ -7773,6 +7773,21 @@ static uint32_t display13EDPLinkConfigs=0,display13EDPLinkLast[3]={UINT32_MAX,0,
+ // The last TRAINING_PATTERN_SET sent with TRAINING_LANEx_SET: microseconds the
+ // clock recovery waited for the DDI buffer, waits that timed out, the result.
+ static uint32_t display13EDPOrderLast[3]={0,0,UINT32_MAX};
++static Display13EDPLink::Backlight display13EDPBacklight;
++// Brightness over AUX turned back on: count, then the last 0x344 and level the
++// panel reported, whether the level was written, the result, 0x344 read back,
++// the milliseconds waited for the interface (UINT32_MAX: it never came).
++static uint32_t display13EDPBacklightRestores=0;
++static uint32_t display13EDPBacklightLast[6]={UINT32_MAX,UINT32_MAX,0,UINT32_MAX,UINT32_MAX,UINT32_MAX};
++// Intel's OUI written to the panel: count and last result; donor source
++// identifications kept off the panel.
++static uint32_t display13EDPOUIWrites=0,display13EDPOUILast=UINT32_MAX,display13EDPOUIReplaced=0;
++static void display13EDPBacklightPublish() {
++ const auto &b=display13EDPBacklight;const auto *l=display13EDPBacklightLast;
++ uint32_t record[17]={2,b.known,b.firmwareAux,b.firmwareOUI,b.firmwareControl,b.firmwareNits,b.lastNits,
++  display13EDPBacklightRestores,l[0],l[1],l[2],l[3],l[4],l[5],display13EDPOUIWrites,display13EDPOUILast,display13EDPOUIReplaced};
++ IORegistryEntry::getRegistryRoot()->setProperty("WEXEDPBacklight",record,sizeof(record));
++}
+ static void display13EDPLinkPublish() {
+  const auto &o=display13EDPOrder;
+  uint32_t record[15]={2,display13EDPLink.assrHidden,display13EDPLink.intervalMasked,display13EDPLinkConfigs,
+@@ -7780,6 +7795,18 @@ static void display13EDPLinkPublish() {
+   o.holds,o.joined,o.delivered,o.replaced,display13EDPOrderLast[0],display13EDPOrderLast[1],display13EDPOrderLast[2]};
+  IORegistryEntry::getRegistryRoot()->setProperty("WEXEDPLink",record,sizeof(record));
+ }
++// Intel's OUI on the panel, written only when the panel does not have it
++// (intel_dp_init_source_oui). Returns the result of the read, or of the write.
++uint32_t XE::display13EDPIntelOUI(void *port) {
++ namespace L=Display13EDPLink;
++ uint8_t oui[L::SourceOUILength]={};
++ auto r=FunctionCast(wrapDisplay13ReadAUX,callbackXE->orgDisplay13ReadAUX)(port,L::SourceOUI,oui,sizeof(oui));
++ if(r || L::intelOUI(oui))return r;
++ uint8_t intel[L::SourceOUILength]={L::IntelOUI[0],L::IntelOUI[1],L::IntelOUI[2]};
++ r=FunctionCast(wrapDisplay13WriteAUX,callbackXE->orgDisplay13WriteAUX)(port,L::SourceOUI,intel,sizeof(intel));
++ ++display13EDPOUIWrites;display13EDPOUILast=r;
++ return r;
++}
+ uint32_t XE::wrapDisplay13ReadAUX(void *port,uint32_t address,void *data,uint32_t length) {
+  auto &c=display13FBPower;if(!c.lock)return kIOReturnNotReady;
+  namespace L=Display13EDPLink;
+@@ -7800,6 +7827,18 @@ uint32_t XE::wrapDisplay13ReadAUX(void *port,uint32_t address,void *data,uint32_
+   if(display13EDPLink.assrHidden+display13EDPLink.intervalMasked+display13EDPLink.tps4Hidden!=before)display13EDPLinkPublish();
+  }
+  if(!r && complete && panel && display13EDPKeepActive())Display13EDPKeep::capLinkCaps(address,static_cast<uint8_t *>(data),length);
++ if(!r && complete && panel)L::level(display13EDPBacklight,address,static_cast<const uint8_t *>(data),length);
++ // The firmware's brightness over AUX, while the panel still has it: at the
++ // donor's first read of the receiver caps.
++ if(!r && complete && panel && address==L::ReceiverCaps && !display13EDPBacklight.known) {
++  uint8_t oui[L::SourceOUILength]={},caps[5]={},nits[2]={};
++  const auto read=FunctionCast(wrapDisplay13ReadAUX,callbackXE->orgDisplay13ReadAUX);
++  if(!read(port,L::SourceOUI,oui,sizeof(oui)) && !read(port,L::IntelCaps,caps,sizeof(caps)) &&
++     !read(port,L::IntelNits,nits,sizeof(nits)))
++   L::firmware(display13EDPBacklight,oui,caps,nits);
++  else display13EDPBacklight.known=true;
++  display13EDPBacklightPublish();
++ }
+  return r ? r : complete ? 0 : kIOReturnNotReady;
+ }
+ uint32_t XE::wrapDisplay13WriteAUX(void *port,uint32_t address,void *data,uint32_t length) {
+@@ -7838,9 +7877,15 @@ uint32_t XE::wrapDisplay13WriteAUX(void *port,uint32_t address,void *data,uint32
+   display13EDPOrderLast[2]=r;display13EDPLinkPublish();
+   return finish(r);
+  }
+- // Before the panel's link configuration, what Linux writes first: the
+- // receiver in D0 (three tries 1 ms apart, as intel_dp_set_power) and 8b/10b.
++ // The donor's source identification: Intel's OUI stays on the panel instead.
++ if(panel && L::replacesOUI(display13EDPBacklight,address,length)) {
++  const auto r=display13EDPIntelOUI(port);++display13EDPOUIReplaced;display13EDPBacklightPublish();
++  return finish(r);
++ }
++ // Before the panel's link configuration, what Linux writes first: Intel's
++ // OUI, the receiver in D0 (three tries 1 ms apart, as intel_dp_set_power) and 8b/10b.
+  if(panel && L::startsLinkConfig(address,bytes,length)) {
++  if(display13EDPBacklight.firmwareAux) {display13EDPIntelOUI(port);display13EDPBacklightPublish();}
+   uint8_t power=L::PowerD0,coding=L::Coding8b10b;
+   uint32_t powered=kIOReturnNotReady,tries=0;
+   while(tries<3 && (powered=wrapDisplay13WriteAUX(port,L::SetPower,&power,1))) {++tries;IOSleep(1);}
+@@ -7850,6 +7895,39 @@ uint32_t XE::wrapDisplay13WriteAUX(void *port,uint32_t address,void *data,uint32
+  }
+  return finish(send(address,data,length));
+ }
++// After the panel trained: brightness over AUX back on and SDP override set,
++// as the GOP and Linux enable them, when the firmware had brightness over AUX
++// on (kern_display13_edp_link.hpp).
++void XE::display13EDPTrained(void *port) {
++ auto &c=display13FBPower;if(!c.lock)return;
++ namespace L=Display13EDPLink;
++ IOLockLock(c.lock);const bool ready=display13AUXReady(port,false);
++ const auto ddi=ready ? Display13FBMemory::field<uint32_t>(port,0x120) : UINT32_MAX;
++ const bool panel=ddi<2 && (callbackXE->adlnOutputWiring.panel&(1U<<ddi));IOLockUnlock(c.lock);
++ if(!panel || !display13EDPBacklight.firmwareAux)return;
++ auto *last=display13EDPBacklightLast;
++ // Intel's OUI, then the GOP's wait for the panel to offer the interface.
++ display13EDPIntelOUI(port);
++ uint8_t caps[3]={};uint32_t waited=0;
++ while(wrapDisplay13ReadAUX(port,L::IntelCaps,caps,sizeof(caps)) || !L::interface(caps)) {
++  if(waited>=L::CapsWaitMs) {last[5]=UINT32_MAX;display13EDPBacklightPublish();return;}
++  IOSleep(1);++waited;
++ }
++ last[5]=waited;
++ uint8_t control=0,nits[2]={};
++ if(wrapDisplay13ReadAUX(port,L::IntelControl,&control,1) || wrapDisplay13ReadAUX(port,L::IntelNits,nits,2)) {
++  display13EDPBacklightPublish();return;
++ }
++ const auto plan=L::restore(display13EDPBacklight,control,uint16_t(nits[0]|nits[1]<<8),caps[1]);
++ if(!plan.control) {display13EDPBacklightPublish();return;}
++ uint8_t level[4]={plan.nits[0],plan.nits[1],plan.nits[2],plan.nits[3]},value=plan.controlValue,readback=0;
++ uint32_t r=plan.level ? wrapDisplay13WriteAUX(port,L::IntelNits,level,sizeof(level)) : 0;
++ if(!r)r=wrapDisplay13WriteAUX(port,L::IntelControl,&value,1);
++ ++display13EDPBacklightRestores;
++ last[0]=control;last[1]=uint32_t(nits[0]|nits[1]<<8);last[2]=plan.level;last[3]=r;
++ last[4]=wrapDisplay13ReadAUX(port,L::IntelControl,&readback,1) ? UINT32_MAX : readback;
++ display13EDPBacklightPublish();
++}
+ uint32_t XE::wrapDisplay13I2CAUX(void *port,uint32_t command,uint32_t *packet,uint32_t length,uint8_t flag) {
+  auto &c=display13FBPower;if(!c.lock)return kIOReturnNotReady;
+  IOLockLock(c.lock);const bool ready=display13AUXReady(port,false);IOLockUnlock(c.lock);
+@@ -8068,7 +8146,9 @@ uint32_t XE::wrapDisplay13PortTraining(void *port,void *request) {
+  if(valid)p[0x11A]&=p[0x10];
+  IOLockUnlock(c.lock);
+  if(!valid || (needsDSCOff && !display13BootPanelDSCOff(port,ddi)))return kIOReturnNotReady;
+- return FunctionCast(wrapDisplay13PortTraining,s->orgDisplay13PortTraining)(port,request);
++ const auto r=FunctionCast(wrapDisplay13PortTraining,s->orgDisplay13PortTraining)(port,request);
++ if(!r)display13EDPTrained(port);
++ return r;
+ }
+ // Deferred native clock writes are per pipe and protected by the display
+ // owner lock. The native port disable finishes them before PLL/DDI teardown.
+diff --git a/WhateverXe/kern_xe.hpp b/WhateverXe/kern_xe.hpp
+index f89e8f1..6638525 100644
+--- a/WhateverXe/kern_xe.hpp
++++ b/WhateverXe/kern_xe.hpp
+@@ -232,6 +232,8 @@ private:
+  static bool display13AUXReady(void *port,bool command,bool retained=false);
+  static uint32_t wrapDisplay13ReadAUX(void *port,uint32_t address,void *data,uint32_t length);
+  static uint32_t wrapDisplay13WriteAUX(void *port,uint32_t address,void *data,uint32_t length);
++ static void display13EDPTrained(void *port);
++ static uint32_t display13EDPIntelOUI(void *port);
+  static uint32_t wrapDisplay13I2CAUX(void *port,uint32_t command,uint32_t *packet,uint32_t length,uint8_t flag);
+  static uint32_t wrapDisplay13RunAUX(void *port,uint32_t command,uint32_t *packet,uint32_t length,bool flag);
+  mach_vm_address_t orgDisplay13TrainingPattern {},orgDisplay13SignalLevels {};
+diff --git a/tests/display13_boot_handoff.py b/tests/display13_boot_handoff.py
+index 3432f3a..43c7c38 100644
+--- a/tests/display13_boot_handoff.py
++++ b/tests/display13_boot_handoff.py
+@@ -74,6 +74,8 @@ base=base.replace('struct XE {','''struct XE {
+  static uint32_t wrapDisplay13WriteAUX(void*,uint32_t,void*,uint32_t);
+  static bool display13BootPanelDSCOff(void*,unsigned);
+  static uint32_t wrapDisplay13PortTraining(void*,void*);
++ // A successful panel training notifies the eDP link helpers; covered by display13_training_frontend.
++ static void display13EDPTrained(void*){}
+  uintptr_t display13DPImage=0,framebufferClockImage=0,tglPortByDDI=0;
+  uintptr_t orgDisplay13TCEnableClocks=0,orgDisplay13TCDisableClocks=0;
+  bool adlsDisplaySelected=false,dsiStopAttempted=false,dsiIRQParked=false,dsiResourcesReady=false;
+diff --git a/tests/display13_edp_keep_route.py b/tests/display13_edp_keep_route.py
+index 9b63fba..c5d3058 100644
+--- a/tests/display13_edp_keep_route.py
++++ b/tests/display13_edp_keep_route.py
+@@ -10,7 +10,7 @@ functions='\n'.join(re.search(re.escape(sig)+r'.*?\n\}',s,re.S).group() for sig
+  'uint8_t *XE::display13SSTPort(', 'bool XE::display13HDMIPort(', 'bool XE::display13MainLinkAUX(',
+  'uint32_t XE::wrapDisplay13EnablePort(', 'uint32_t XE::wrapDisplay13DisablePort(',
+  'uint32_t XE::wrapDisplay13SignalLevels(', 'uint32_t XE::wrapDisplay13TrainingPattern(',
+- 'bool XE::display13AUXReady(', 'uint32_t XE::wrapDisplay13ReadAUX(', 'uint32_t XE::wrapDisplay13WriteAUX(',
++ 'bool XE::display13AUXReady(', 'uint32_t XE::wrapDisplay13ReadAUX(', 'uint32_t XE::wrapDisplay13WriteAUX(', 'void XE::display13EDPTrained(',
+  'bool XE::wrapDisplay13RegsNeedUpdate(',
+  'bool XE::display13EDPBlankReady(', 'void XE::display13EDPBlankPublishReady(', 'bool XE::display13EDPBlankPower('])
+ binding=re.search(r'static TGLFBBinding::Readout adlnInspectPathBinding\(.*?\n\}',s,re.S).group()
+diff --git a/tests/display13_edp_keep_route_fixture.cpp b/tests/display13_edp_keep_route_fixture.cpp
+index e9689e4..63b1e88 100644
+--- a/tests/display13_edp_keep_route_fixture.cpp
++++ b/tests/display13_edp_keep_route_fixture.cpp
+@@ -3,9 +3,10 @@
+ // (wrapDisplay13RegsNeedUpdate) over the panel path the IdeaPad Slim 5
+ // 14IAH8's firmware lit, with the real boot readout, AUX bridge and owner
+ // lock, mock MMIO and a sink with the panel's measured DPCD.
+-struct Sink {uint8_t dpcd[0x2300] {};bool trained=false;unsigned statusReads=0;} sink;
++struct Sink {uint8_t dpcd[0x2300] {};bool trained=false;unsigned statusReads=0;uint32_t failingRead=UINT32_MAX;} sink;
+ unsigned sinkRead(void *,uint32_t address,void *data,uint32_t length){
+  assert(!locked);auto b=static_cast<uint8_t *>(data);
++ if(address==sink.failingRead)return 0xE00002BCU;
+  if(address<=0x202 && address+length>0x202)++sink.statusReads;
+  uint8_t status[6] {};if(sink.trained){status[0]=0x77;status[2]=0x01;}
+  for(uint32_t i=0;i<length;++i){const auto a=address+i;b[i]=a>=0x202 && a<0x208 ? status[a-0x202] : sink.dpcd[a];}
+@@ -31,6 +32,10 @@ void sinkReset(){
+  const uint8_t rates[16]={0xa4,0x1f,0x30,0x2a,0x76,0x2f,0xbc,0x34,0x48,0x3f,0x60,0x54,0x78,0x69,0,0};
+  memcpy(sink.dpcd+0x10,rates,16);sink.dpcd[0x700]=0x05;sink.dpcd[0x701]=0xfd;sink.dpcd[0x702]=0xff;sink.dpcd[0x703]=0x02;
+  sink.dpcd[0x100]=0x14;sink.dpcd[0x101]=0x82;sink.dpcd[0x115]=3;sink.dpcd[0x10A]=0x80;sink.dpcd[0x600]=1;
++ // The Intel TCON brightness interface as the firmware leaves it: Intel's
++ // OUI, version 1, nits, SDR brightness over AUX, on; 30 nits.
++ const uint8_t intel[5]={0x01,0x10,0x01,0x00,0x10},oui[3]={0x00,0xaa,0x01};
++ memcpy(sink.dpcd+0x340,intel,5);memcpy(sink.dpcd+0x300,oui,3);sink.dpcd[0x354]=30;
+ }
+ void edpSetup(Fixture &f,Map &map,bool panel=true){
+  setup(f,map,0,0,2,10,panel);auto &c=display13FBPower;state.display13FBAUXHooksReady=true;
+@@ -42,6 +47,7 @@ void edpSetup(Fixture &f,Map &map,bool panel=true){
+  map.regs[0x64000]=0x80;sinkReset();sinkWrites=SinkWrites{};display13EDPLink={};
+  display13EDPOrder={};display13EDPOrderLast[0]=display13EDPOrderLast[1]=0;display13EDPOrderLast[2]=UINT32_MAX;
+  testOnDelay()=nullptr;testDelayedUs()=0;
++ display13EDPBacklight={};display13EDPBacklightRestores=0;display13EDPOUIWrites=display13EDPOUIReplaced=0;
+ }
+ // getDPCDInfo and the link setup read the receiver caps, the extended caps,
+ // the rate table and the LINK_BW_SET they reuse. Under -wex-edp-keep every view
+@@ -123,6 +129,98 @@ void orderScenarios(unsigned &scenarios){
+   ++scenarios;}
+  sinkWrites=SinkWrites{};display13EDPOrder={};
+ }
++// Brightness over AUX: the firmware's state read at the donor's first caps
++// read; Intel's OUI kept on the panel; after the panel trains, the interface
++// awaited and brightness over AUX back on when a power loss turned it off,
++// with the last level read from the panel, or the firmware's.
++void backlightScenarios(unsigned &scenarios){
++ const auto record=[](){auto &d=IORegistryEntry::getRegistryRoot()->data;auto i=d.find("WEXEDPBacklight");
++  std::vector<uint32_t> r;if(i!=d.end()){r.resize(i->second.size()/4);memcpy(r.data(),i->second.data(),r.size()*4);}return r;};
++ const auto boot=[](Fixture &f){uint8_t caps[16];assert(!XE::wrapDisplay13ReadAUX(f.port,0,caps,16));};
++ const auto powerLoss=[](){memset(sink.dpcd+0x300,0,3);sink.dpcd[0x344]=0;sink.dpcd[0x354]=sink.dpcd[0x355]=0;};
++ const LinkWrite intel{0x300,{0x00,0xaa,0x01}};
++ // The panel after a system sleep: Intel's OUI, then the level, then 0x344, as Linux.
++ {Fixture f(0,0,0);Map map;edpSetup(f,map);boot(f);
++  const auto &b=display13EDPBacklight;
++  assert(b.known && b.firmwareAux && b.firmwareOUI && b.firmwareNits==30 && !b.lastNits);
++  auto r=record();assert(r.size()==17 && r[0]==2 && r[1]==1 && r[2]==1 && r[3]==1 && r[4]==0x10 && r[5]==30 && !r[7]);
++  uint8_t again[16];sink.dpcd[0x344]=0;assert(!XE::wrapDisplay13ReadAUX(f.port,0,again,16) && b.firmwareControl==0x10);
++  sink.dpcd[0x344]=0x10;
++  // AuxDim's check of the level it wrote, through the donor: remembered.
++  uint8_t level[2];sink.dpcd[0x354]=29;assert(!XE::wrapDisplay13ReadAUX(f.port,0x354,level,2) && b.lastNits==29);
++  powerLoss();uint8_t zero[2];assert(!XE::wrapDisplay13ReadAUX(f.port,0x354,zero,2) && b.lastNits==29);
++  sinkWrites.allowed=true;const unsigned slept=testSleptMs();XE::display13EDPTrained(f.port);
++  assert((sinkWrites.log==std::vector<LinkWrite>{intel,{0x354,{29,0,0,0}},{0x344,{0x10}}}) && sink.dpcd[0x344]==0x10);
++  r=record();assert(r[7]==1 && !r[8] && !r[9] && r[10]==1 && !r[11] && r[12]==0x10 && !r[13] && r[14]==1 && !r[15]);
++  assert(testSleptMs()==slept);
++  // Trained again with the interface on: nothing to write.
++  XE::display13EDPTrained(f.port);assert(sinkWrites.log.size()==3 && record()[7]==1);
++  ++scenarios;}
++ // The firmware's level when none was read since; a level that came back
++ // stays; other bits of 0x344 stay.
++ {Fixture f(0,0,0);Map map;edpSetup(f,map);boot(f);
++  powerLoss();sinkWrites.allowed=true;XE::display13EDPTrained(f.port);
++  assert((sinkWrites.log==std::vector<LinkWrite>{intel,{0x354,{30,0,0,0}},{0x344,{0x10}}}));
++  powerLoss();sink.dpcd[0x344]=0x01;sink.dpcd[0x354]=0x90;sink.dpcd[0x355]=0x01;sinkWrites.log.clear();
++  XE::display13EDPTrained(f.port);
++  assert((sinkWrites.log==std::vector<LinkWrite>{intel,{0x344,{0x11}}}) && record()[9]==0x190 && !record()[10]);
++  ++scenarios;}
++ // The interface the panel does not offer within 200 ms, 1 ms apart: nothing
++ // more written. A failed level write leaves 0x344 alone.
++ {Fixture f(0,0,0);Map map;edpSetup(f,map);boot(f);
++  powerLoss();sink.dpcd[0x341]=0;sinkWrites.allowed=true;const unsigned slept=testSleptMs();
++  XE::display13EDPTrained(f.port);
++  assert((sinkWrites.log==std::vector<LinkWrite>{intel}) && testSleptMs()==slept+200 && record()[13]==UINT32_MAX && !record()[7]);
++  sink.dpcd[0x341]=0x10;sinkWrites.log.clear();sinkWrites.failing=0x354;XE::display13EDPTrained(f.port);
++  assert((sinkWrites.log==std::vector<LinkWrite>{{0x354,{30,0,0,0}}}) && !sink.dpcd[0x344] && record()[11]==0xE00002BCU);
++  ++scenarios;}
++ // The donor's source identification (Apple's OUI and device id) stays off
++ // the panel: Intel's OUI goes there only when the panel lost it. Intel's OUI
++ // also goes before the link configuration.
++ {Fixture f(0,0,0);Map map;edpSetup(f,map);boot(f);sinkWrites.allowed=true;
++  uint8_t apple[12]={0x00,0x10,0xfa,'A','A','P','L',0,0,1,1,0},bw[2]={0x0a,0x82};
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x300,apple,12) && sinkWrites.log.empty());
++  powerLoss();assert(!XE::wrapDisplay13WriteAUX(f.port,0x300,apple,12));
++  assert((sinkWrites.log==std::vector<LinkWrite>{intel}) && !memcmp(sink.dpcd+0x300,"\x00\xaa\x01\x00",4));
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x302,apple,2) && sinkWrites.log.size()==1);  // overlaps the OUI
++  assert(!XE::wrapDisplay13WriteAUX(f.port,0x303,apple,2) && sinkWrites.log.size()==2);  // after it: the donor's
++  powerLoss();sinkWrites.log.clear();assert(!XE::wrapDisplay13WriteAUX(f.port,0x100,bw,2));
++  assert(sinkWrites.log.size()==4 && sinkWrites.log[0]==intel && sinkWrites.log[1].first==0x600 && sinkWrites.log[3].first==0x100);
++  auto r=record();assert(r[14]==2 && !r[15] && r[16]==3);
++  ++scenarios;}
++ // Brightness the firmware did not put over AUX, under Intel's OUI, a panel
++ // without the interface, an unreadable interface: never written, the
++ // donor's source identification passes.
++ for(unsigned c=0;c<4;++c) {
++  Fixture f(0,0,0);Map map;edpSetup(f,map);
++  if(c==0)sink.dpcd[0x344]=0;
++  if(c==1)sink.dpcd[0x342]=0;
++  if(c==2)sink.failingRead=0x340;
++  if(c==3)sink.dpcd[0x301]=0x10;
++  boot(f);assert(display13EDPBacklight.known && !display13EDPBacklight.firmwareAux);
++  sink.failingRead=UINT32_MAX;powerLoss();sinkWrites.allowed=true;XE::display13EDPTrained(f.port);
++  assert(sinkWrites.log.empty() && !record()[7]);
++  uint8_t apple[3]={0x00,0x10,0xfa};assert(!XE::wrapDisplay13WriteAUX(f.port,0x300,apple,3) && sinkWrites.log.size()==1);
++ }
++ ++scenarios;
++ // The ATNA40CT01's caps (0x341 = 0x77, SDP colorimetry): after the donor
++ // trains the firmware-lit panel, 0x344 goes from the firmware's 0x10 to
++ // Linux's 0x90, the level stays; after a power loss the level, then 0x90.
++ {Fixture f(0,0,0);Map map;edpSetup(f,map);sink.dpcd[0x341]=0x77;sink.dpcd[0x354]=0x90;sink.dpcd[0x355]=0x01;boot(f);
++  sinkWrites.allowed=true;XE::display13EDPTrained(f.port);
++  assert((sinkWrites.log==std::vector<LinkWrite>{{0x344,{0x90}}}) && sink.dpcd[0x344]==0x90);
++  auto r=record();assert(r[7]==1 && r[8]==0x10 && r[9]==0x190 && !r[10] && !r[11] && r[12]==0x90);
++  XE::display13EDPTrained(f.port);assert(sinkWrites.log.size()==1);
++  powerLoss();sinkWrites.log.clear();XE::display13EDPTrained(f.port);
++  assert((sinkWrites.log==std::vector<LinkWrite>{intel,{0x354,{0x90,0x01,0,0}},{0x344,{0x90}}}));
++  ++scenarios;}
++ // Another port: neither read at boot nor written.
++ {Fixture f(0,0,0);Map map;edpSetup(f,map,false);boot(f);
++  assert(!display13EDPBacklight.known);powerLoss();sinkWrites.allowed=true;
++  XE::display13EDPTrained(f.port);assert(sinkWrites.log.empty());
++  ++scenarios;}
++ sinkWrites=SinkWrites{};
++}
+ // The panel's link training as the firmware and Linux run it
+ // (kern_display13_edp_link.hpp): the donor's reads of the receiver caps, its
+ // link configuration writes and the order of its training pattern writes.
+@@ -199,8 +297,9 @@ void linkScenarios(){
+   assert((sinkWrites.log==std::vector<LinkWrite>{{0x100,{0x0A,0x82}},{0x102,{0x21}},{0x103,{0,0,0,0}}}) && !display13EDPOrder.holds);
+   ++scenarios;}
+  orderScenarios(scenarios);
++ backlightScenarios(scenarios);
+  sinkWrites=SinkWrites{};display13EDPLink={};
+- printf("PASS Display13 eDP link: interval 0, no ASSR and TPS3 in the donor's caps view, D0 and 8b/10b before the link configuration, training patterns after the source (%u scenarios)\n",scenarios);
++ printf("PASS Display13 eDP link: interval 0, no ASSR and TPS3 in the donor's caps view, D0 and 8b/10b before the link configuration, training patterns after the source, Intel's OUI on the panel and brightness over AUX back on after training (%u scenarios)\n",scenarios);
+ }
+ // The panel path the firmware lit: pipe A -> DDI A eDP SST x2, 8 bpc,
+ // 1920x1200 from the panel's EDID DTD (154.25 MHz, 1920+160 x 1200+36, sync
+diff --git a/tests/display13_edp_link.cpp b/tests/display13_edp_link.cpp
+index b1cd1f4..fb1d66c 100644
+--- a/tests/display13_edp_link.cpp
++++ b/tests/display13_edp_link.cpp
+@@ -140,6 +140,53 @@ int main() {
+         }
+         ++cases;
+     }
++    // Brightness over AUX: the firmware's state, the level read since, the
++    // donor's source identification and what goes back after a power loss.
++    // The ATNA40CT01 at boot: Intel's OUI, version 1, nits, SDR over AUX, on.
++    {
++        const uint8_t intel[3]={0x00,0xaa,0x01},apple[3]={0x00,0x10,0xfa},on[5]={0x01,0x10,0x01,0x00,0x10},nits[2]={30,0};
++        Backlight b;firmware(b,intel,on,nits);
++        assert(b.known && b.firmwareAux && b.firmwareOUI && b.firmwareControl==0x10 && b.firmwareNits==30 && !b.lastNits);
++        auto r=restore(b,0x00,0);          // power lost: level 0, interface off
++        assert(r.control && r.controlValue==0x10 && r.level && r.nits[0]==30 && !r.nits[1] && !r.nits[2] && !r.nits[3]);
++        // Levels read from the panel: other than 0, where 0x354/0x355 is in the read.
++        const uint8_t span[4]={0x10,29,0,0},zero[2]={0,0},high[2]={0x90,0x01};
++        level(b,0x353,span,4);assert(b.lastNits==29);
++        level(b,IntelNits,zero,2);level(b,0x353,span,2);level(b,0x355,high,2);level(b,IntelNits,high,1);
++        assert(b.lastNits==29);
++        r=restore(b,0x00,0);assert(r.level && r.nits[0]==29 && !r.nits[1]);
++        level(b,IntelNits,high,2);r=restore(b,0x00,0);assert(r.nits[0]==0x90 && r.nits[1]==0x01);
++        r=restore(b,0x05,400);             // a level kept, other bits kept
++        assert(r.control && r.controlValue==0x15 && !r.level);
++        r=restore(b,0x10,0);               // still on: nothing
++        assert(!r.control && !r.level);
++        Backlight z;firmware(z,intel,on,zero);
++        r=restore(z,0,0);assert(r.control && !r.level);   // no level to give back
++        // The donor's writes that touch 0x300-0x302 are kept off the panel.
++        assert(replacesOUI(b,SourceOUI,12) && replacesOUI(b,0x302,1) && replacesOUI(b,0x2F0,0x11));
++        assert(!replacesOUI(b,0x303,9) && !replacesOUI(b,0x2F0,0x10) && !replacesOUI(b,SourceOUI,0));
++        assert(intelOUI(intel) && !intelOUI(apple) && !intelOUI(nullptr));
++        // Off unless the firmware had it on, under Intel's OUI, with the caps for it.
++        const uint8_t variants[][5]={{0x01,0x10,0x01,0x00,0x00},{0x00,0x10,0x01,0x00,0x10},
++                                     {0x01,0x00,0x01,0x00,0x10},{0x01,0x10,0x00,0x00,0x10}};
++        for(const auto &v:variants) {
++            Backlight o;firmware(o,intel,v,nits);
++            assert(o.known && !o.firmwareAux && !restore(o,0,0).control && !replacesOUI(o,SourceOUI,3));
++            level(o,IntelNits,nits,2);assert(!o.lastNits);
++        }
++        // SDP override as Linux: set when the panel offers SDP colorimetry
++        // (the ATNA40CT01's 0x341 = 0x77), cleared otherwise; the level only
++        // when brightness over AUX was off. The firmware's 0x10 becomes 0x90.
++        r=restore(b,0x10,400,0x77);assert(r.control && r.controlValue==0x90 && !r.level);
++        r=restore(b,0x90,400,0x77);assert(!r.control);
++        r=restore(b,0x00,0,0x77);assert(r.control && r.controlValue==0x90 && r.level);
++        r=restore(b,0x90,400,0x10);assert(r.control && r.controlValue==0x10 && !r.level);
++        assert(!restore(Backlight{},0x10,400,0x77).control);
++        Backlight a;firmware(a,apple,on,nits);
++        assert(!a.firmwareAux && !a.firmwareOUI && !restore(a,0,0).control && !replacesOUI(a,SourceOUI,3));
++        assert(!restore(Backlight{},0,0).control);
++        ++cases;
++    }
+     printf("PASS Display13 eDP link decisions (%u cases)\n",cases);
+     return 0;
+ }
+diff --git a/tests/display13_training_frontend.py b/tests/display13_training_frontend.py
+index 6e4938b..9120fb0 100644
+--- a/tests/display13_training_frontend.py
++++ b/tests/display13_training_frontend.py
+@@ -24,6 +24,7 @@ code=code.replace('struct XE {','''struct XE {
+  static uint32_t wrapDisplay13PortTraining(void*,void*);
+  static bool display13BootPanelDSCOff(void*,unsigned){assert(false);return false;}
+  static bool display13DeferClock(void*,uint64_t,uint32_t,uintptr_t);
++ static inline unsigned trained=0;static void display13EDPTrained(void*){assert(!locked);++trained;}
+ '''.replace('LEASE',lease))
+ code=code.replace('static bool display13StopTranscoder(void*){assert(false);return false;}','static bool display13StopTranscoder(void*);')
+ code=code.replace('static bool display13TrainingPath(void*,uint32_t&,uint32_t&){return false;}','static bool display13TrainingPath(void*,uint32_t&,uint32_t&);')
+@@ -40,6 +41,7 @@ extra=r'''
+ void *testPort;void *testLookup(void*p){return p==testPort?currentPath:nullptr;}
+ void *testByDDI(unsigned ddi){return Display13FBMemory::field<unsigned>(testPort,0x120)==ddi?testPort:nullptr;}
+ unsigned nativeTrain(void*p,void*){assert(p==testPort&&!locked);return XE::wrapDisplay13TrainingPattern(currentPath,1);}
++unsigned failedTrain(void*p,void*){assert(p==testPort&&!locked);return 0xE00002BCU;}
+ int main(){IORecursiveLock pool;
+  for(unsigned ddi:{0U,1U,3U,4U,5U,6U})for(unsigned pipe=0;pipe<3;++pipe)for(unsigned cap=0;cap<2;++cap)for(unsigned wanted=0;wanted<2;++wanted){
+   Fixture f(2-pipe,pipe,ddi);Map map;setup(f,map,ddi,pipe,4,6,ddi<2);testPort=f.port;
+@@ -54,7 +56,12 @@ int main(){IORecursiveLock pool;
+   lease.adopted=true;assert(!XE::display13TrainingPath(f.path,d,p));lease.adopted=false;
+   put(f.fb,0x49e8,1U);assert(!XE::display13TrainingPath(f.path,d,p));put(f.fb,0x49e8,0U);
+   if(ddi<2)put(f.port,0x550,0U); // native constructor, before setPortMode
++  const auto trained=XE::trained;
+   assert(!XE::wrapDisplay13PortTraining(f.port,nullptr));assert(f.port[0x11a]==(cap&wanted));
++  assert(XE::trained==trained+1);  // after a successful native training, outside the lock
++  state.orgDisplay13PortTraining=(uintptr_t)failedTrain;
++  assert(XE::wrapDisplay13PortTraining(f.port,nullptr)==0xE00002BCU && XE::trained==trained+1);
++  state.orgDisplay13PortTraining=(uintptr_t)nativeTrain;
+   assert((map.regs[0x60540+0x1000*pipe]&0x40000U)==((cap&wanted)<<18));
+   const auto clock=0x46140+4*pipe;assert(map.regs[clock]==((ddi+(ddi>=3?3:1))<<28));
+   assert(!XE::display13DeferClock(f.access,clock,0,state.display13DPImage+0x4d991));
