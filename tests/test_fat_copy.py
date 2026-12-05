@@ -95,7 +95,11 @@ class SimpleInstallTests(unittest.TestCase):
                 self.assertEqual(inputs.call_count,2) # one selection + one yes/no, no magic phrases
             sessions=list((t/'state').glob('migration-*'))
             self.assertEqual(len(sessions),1)
-            self.assertEqual(g.tree(sessions[0]/'backup-EFI'),before)
+            saved=g.tree(sessions[0]/'backup-EFI')
+            self.assertTrue(saved and len(saved)<len(before))
+            self.assertTrue(all(before[k]==v for k,v in saved.items()))
+            self.assertFalse((sessions[0]/'backup-EFI/OC/OpenCore.efi').exists())
+            self.assertFalse((sessions[0]/'staged-EFI').exists())
             state=json.loads((sessions[0]/'state.json').read_text())
             self.assertEqual(state['phase'],'efi-installed-reboot-required')
             live=plistlib.loads((volume/'EFI/OC/config.plist').read_bytes())

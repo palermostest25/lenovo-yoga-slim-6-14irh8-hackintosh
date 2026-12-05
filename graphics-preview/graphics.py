@@ -313,6 +313,7 @@ def install_efi(args):
         efi = Path(fresh['MountPoint']) / 'EFI'
         if not (efi / 'OC/config.plist').is_file():
             raise ValueError('Existing OpenCore EFI required')
+        clean_owned_efi_artifacts(efi, part_uuid)
         prior = latest_record(root_uuid, part_uuid)
         if prior and json.loads(prior.read_text())['phase'] == 'copying':
             print('Restoring the interrupted attempt before continuing...')
@@ -335,13 +336,11 @@ def install_efi(args):
         if tree(efi) != before:
             raise ValueError('EFI changed during staging')
         backup = session / 'backup-EFI'
-        shutil.copytree(efi, backup)
-        if tree(backup) != before:
-            raise ValueError('Backup verification failed')
+        save_graphics_rollback(efi, backup)
         rollback_pkg = cache_rollback(backup)
         old = {e['BundlePath']: e['Enabled'] for e in original['Kernel']['Add']}
         state = dict(phase='backed-up', root_uuid=root_uuid, partition_uuid=part_uuid,
-                     profile='official', version=MANIFEST['version'], backup_sha256=before,
+                     profile='official', version=MANIFEST['version'], backup_scope='graphics-only', backup_sha256=tree(backup),
                      old_enabled=old, old_sip=original['NVRAM']['Add'][GUID]['csr-active-config'].hex(),
                      staged_sha256=tree(stage), graphics=MANIFEST['graphics'],
                      rollback=MANIFEST['rollback'], rollback_pkg=str(rollback_pkg),
@@ -350,10 +349,13 @@ def install_efi(args):
         record.write_text(json.dumps(state, indent=2))
         # Files are copied beside their destination and verified before rename. Config goes last.
         # FAT is not atomic: retain independent boot media and this complete verified backup.
+        required = sum(((p.stat().st_size + 65535) // 65536) * 65536 for name in MANAGED for p in (stage / 'OC/Kexts' / name).rglob('*') if p.is_file()) + 524288
+        if shutil.disk_usage(efi).free < required:
+            raise ValueError('EFI still has insufficient free space for the graphics overlay after removing installer leftovers')
         state['phase'] = 'copying'
         record.write_text(json.dumps(state, indent=2))
         # Prepare and verify ALL managed directories + config before changing any active path.
-        # Do not remove old copies: FAT multi-directory commits can still be interrupted.
+        # Rollback files stay on macOS storage; never retain duplicate OC trees on EFI.
         pending = []
         for name in MANAGED:
             dest = efi / 'OC/Kexts' / name
@@ -370,7 +372,7 @@ def install_efi(args):
             raise ValueError('Config copy verification failed; no active paths changed')
         for dest, tmp in pending:
             if dest.exists():
-                dest.rename(dest.with_name(dest.name + '.yoga-old-' + session.name))
+                shutil.rmtree(dest)
             tmp.rename(dest)
         config_tmp.replace(efi / 'OC/config.plist')
         for name in MANAGED:
@@ -378,7 +380,8 @@ def install_efi(args):
         validate(efi, args.ocvalidate)
         state['phase'] = 'efi-installed-reboot-required'
         record.write_text(json.dumps(state, indent=2))
-        print('EFI verified. Backup/state:', session)
+        shutil.rmtree(stage)
+        print('EFI updated. Original graphics settings saved on macOS storage.')
         print('Reboot manually, explicitly choose the selected EFI and OS. Then run phase 2.')
     finally:
         if mounted:
@@ -489,8 +492,11 @@ def restore_stage(current, backup, output, expected):
     shutil.copytree(current, output)
     # Restore the original OpenCore tree as a unit; keep all other EFI vendors current.
     # A complete copy of the pre-revert EFI is retained separately before any mutation.
-    shutil.rmtree(output / 'OC')
-    shutil.copytree(backup / 'OC', output / 'OC')
+    if (backup / 'OC/OpenCore.efi').exists():
+        shutil.rmtree(output / 'OC')
+        shutil.copytree(backup / 'OC', output / 'OC')
+    else:
+        restore_graphics_in_place(output, backup, expected)
     boot = output / 'BOOT'
     if (backup / 'BOOT').exists():
         if boot.exists():
@@ -539,9 +545,9 @@ def revert(args):
     if len(matches) != 1:
         raise ValueError('Original EFI partition UUID not uniquely found; no disk guessing')
     d = matches[0]
-    print('Restore original OC/BOOT on', d['DeviceIdentifier'], '; preserve current other EFI vendor folders.')
+    print('Restore previous graphics on', d['DeviceIdentifier'], '; other EFI files stay in place.')
     print('Graphics 0.4.0 will be reinstalled with AuxKC rebuild.' if pkg_changed else 'Graphics package was not attempted; EFI-only restore.')
-    print('Original config/identity/boot args/SIP will return. Later changes inside OC/BOOT will be archived, then replaced.')
+    print('Original config, identity and graphics settings will return.')
     if args.dry_run:
         if pkg_changed and (not pkg.exists() or digest(pkg) != MANIFEST['rollback']['sha256']):
             print('Original package must be downloaded and verified before writes.')
@@ -561,14 +567,7 @@ def revert(args):
         if (fresh.get('DiskUUID') or fresh.get('VolumeUUID')) != state['partition_uuid']:
             raise ValueError('Partition changed')
         efi = Path(fresh['MountPoint']) / 'EFI'
-        work = Path(tempfile.mkdtemp(prefix='revert-', dir=record.parent))
-        stage = work / 'restored-EFI'
-        restore_stage(efi, backup, stage, state['backup_sha256'])
-        validate(stage, args.ocvalidate)
-        before = tree(efi)
-        shutil.copytree(efi, work / 'before-revert-EFI')
-        if tree(work / 'before-revert-EFI') != before:
-            raise ValueError('Pre-revert backup failed')
+        clean_owned_efi_artifacts(efi, state['partition_uuid'])
         if pkg_changed and state['phase'] != 'original-package-restored':
             state['package_touched'] = True
             state['phase'] = 'reverting-package'
@@ -576,22 +575,7 @@ def revert(args):
             reinstall_original_pkg(pkg)
             state['phase'] = 'original-package-restored'
             record.write_text(json.dumps(state, indent=2))
-        if tree(efi) != before:
-            raise ValueError('EFI changed while restoring package; stop and review before reboot')
-        for name in ('OC', 'BOOT'):
-            if not (stage / name).exists():
-                continue
-            pending = efi / (name + '.yoga-revert-new')
-            displaced = efi / (name + '.yoga-revert-old-' + work.name)
-            if pending.exists() or displaced.exists():
-                raise ValueError('Interrupted EFI restore detected; inspect before retry')
-            copy_plain(stage / name, pending)
-            verify_copy(stage / name, pending)
-            if (efi / name).exists():
-                (efi / name).rename(displaced)
-            pending.rename(efi / name)
-            if tree(efi / name) != tree(stage / name):
-                raise ValueError('Restored EFI verification failed')
+        restore_graphics_in_place(efi, backup, state['backup_sha256'])
         validate(efi, args.ocvalidate)
         state['phase'] = 'reverted-reboot-required'
         record.write_text(json.dumps(state, indent=2))
@@ -642,6 +626,9 @@ def inspect_recovery():
                        '.yoga-revert-old-revert-' in part or part.endswith('.yoga-revert-new')
                        for part in Path(name).parts) or name == 'OC/config.yoga-new'
         data = {k: v for k, v in actual.items() if not staging(k)}
+        if state.get('backup_scope') == 'graphics-only':
+            prefixes = tuple('OC/Kexts/' + n + '/' for n in MANAGED)
+            data = {k: v for k, v in data.items() if k in wanted or k.startswith(prefixes)}
         missing = wanted.keys() - data.keys()
         changed = {k for k in wanted.keys() & data.keys() if wanted[k] != data[k]}
         extra = data.keys() - wanted.keys()
@@ -651,7 +638,7 @@ def inspect_recovery():
         print('Package attempt recorded:', package_touched)
         print('Original EFI comparison: missing=', len(missing), 'changed=', len(changed), 'extra=', len(extra))
         if not missing and not changed and not extra and not package_touched:
-            print('PASS: original EFI file contents match the verified backup; only staging/Finder metadata may differ.')
+            print('PASS: original EFI file contents match the verified backup; only staging/Finder metadata may differ.' if state.get('backup_scope') != 'graphics-only' else 'PASS: saved original graphics and personalized config match.')
             print('The failed attempt did not change the verified boot file contents. Original hardware behavior is not retested here.')
         else:
             print('STOP: cannot certify the original stack unchanged. Do not reboot or run phase 2.')
@@ -679,6 +666,88 @@ def choose_record(args):
     if not record:
         raise ValueError('No matching graphics backup for this macOS installation')
     return record
+
+
+def save_graphics_rollback(efi, destination):
+    """Only personalized config and changed graphics bundles; never a complete EFI backup."""
+    (destination / 'OC/Kexts').mkdir(parents=True)
+    shutil.copyfile(efi / 'OC/config.plist', destination / 'OC/config.plist')
+    for name in MANAGED + ('AMFIPass.kext',):
+        source = efi / 'OC/Kexts' / name
+        if source.exists():
+            copy_plain(source, destination / 'OC/Kexts' / name)
+    for name, sha in tree(destination).items():
+        if digest(efi / name) != sha:
+            raise ValueError('Could not save original graphics settings')
+
+
+def clean_owned_efi_artifacts(efi, partition_uuid):
+    """Remove only paths generated by recorded sessions for this exact EFI partition."""
+    removed = 0
+    for record in STATE.glob('migration-*/state.json'):
+        state = json.loads(record.read_text())
+        if state.get('partition_uuid') != partition_uuid:
+            continue
+        backup = record.parent / 'backup-EFI'
+        if not backup.exists() or tree(backup) != saved_tree(backup, state.get('backup_sha256', {})):
+            continue
+        # Old full-tree revert saved copies here. If a rename was interrupted, recover
+        # the displaced active directory before removing any redundant copies.
+        for work in record.parent.glob('revert-*'):
+            for name in ('OC', 'BOOT'):
+                old = efi / (name + '.yoga-revert-old-' + work.name)
+                if old.exists():
+                    if not (efi / name).exists():
+                        old.rename(efi / name)
+                    else:
+                        shutil.rmtree(old)
+                        removed += 1
+        # These fixed temporary names were created exclusively by the previous installer.
+        for name in ('OC.yoga-revert-new', 'BOOT.yoga-revert-new'):
+            p = efi / name
+            if p.exists() and (efi / name.split('.')[0]).is_dir():
+                shutil.rmtree(p)
+                removed += 1
+        if (efi / 'OC/Kexts').is_dir():
+            config = plistlib.loads((efi / 'OC/config.plist').read_bytes())
+            active = {e['BundlePath'] for e in config['Kernel']['Add'] if e['Enabled']}
+            for name in MANAGED:
+                for suffix in ('.yoga-new', '.yoga-old-' + record.parent.name):
+                    p = efi / 'OC/Kexts' / (name + suffix)
+                    if p.exists() and p.name not in active:
+                        if p.is_symlink():
+                            raise ValueError('Unexpected symbolic link in installer leftovers')
+                        shutil.rmtree(p)
+                        removed += 1
+            temp = efi / 'OC/config.yoga-new'
+            if temp.is_file():
+                temp.unlink()
+    if removed:
+        print('Removed', removed, 'leftover installer copies from EFI.')
+
+
+def restore_graphics_in_place(efi, backup, expected):
+    if tree(backup) != saved_tree(backup, expected):
+        raise ValueError('Saved original graphics files are corrupt')
+    baseline_check(backup)
+    # Only these bundles and config were changed by this migration. No OC/BOOT clone.
+    for name in MANAGED:
+        dest = efi / 'OC/Kexts' / name
+        source = backup / 'OC/Kexts' / name
+        if source.exists() and dest.exists() and tree(source) == tree(dest):
+            continue
+        if dest.exists():
+            shutil.rmtree(dest)
+        if source.exists():
+            copy_plain(source, dest)
+            verify_copy(source, dest)
+    config = backup / 'OC/config.plist'
+    temp = efi / 'OC/config.yoga-new'
+    shutil.copyfile(config, temp)
+    if digest(config) != digest(temp):
+        raise ValueError('Original config restore failed')
+    temp.replace(efi / 'OC/config.plist')
+    validate(efi)
 
 
 def main():

@@ -160,3 +160,5 @@ An optional isolated external test/updater is in [`graphics-preview/README-FIRST
 Preview 2 includes `Revert.command` (original Graphics 0.4.0 reinstall/AuxKC rebuild plus verified EFI restore) and an explicit main-install opt-in. Rollback preparation is mandatory before writes; external output and end-to-end recovery are not hardware-verified. See the release README before testing.
 
 The current preview uses a simple flow: double-click `Install-Graphics.command`, select the EFI and answer y. After reboot, open it again to continue. `Revert.command` finds the matching backup automatically and asks once. Backups and integrity checks run in the background.
+
+Preview 5 removes duplicate OC trees from EFI and automatically cleans recorded installer leftovers. Rollback saves only the affected graphics files and personalized config on macOS storage, then restores them in place.

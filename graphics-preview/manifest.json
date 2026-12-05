@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "channel": "preview",
-  "version": "0.2.0-graphics-preview.4",
+  "version": "0.2.0-graphics-preview.5",
   "hardware_tested": false,
   "profile": "official",
   "os": {
