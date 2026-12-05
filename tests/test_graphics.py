@@ -150,6 +150,8 @@ class MigrationTests(unittest.TestCase):
             self.assertIsNone(z.testzip())
             names = z.namelist()
             self.assertIn('Install-Graphics.command', names)
+            self.assertIn('Revert.command', names)
+            self.assertTrue((z.getinfo('Revert.command').external_attr >> 16) & 0o111)
             self.assertIn('list-display-modes.js', names)
             self.assertFalse(any(n.endswith('.pkg') for n in names))
             self.assertTrue((z.getinfo('Install-Graphics.command').external_attr >> 16) & 0o111)

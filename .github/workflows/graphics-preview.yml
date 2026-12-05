@@ -33,6 +33,7 @@ jobs:
           OCVALIDATE="$validator" python3 -m unittest discover -s tests -v
           python3 -m py_compile graphics-preview/*.py tests/*.py
           bash -n graphics-preview/Install-Graphics.command
+          bash -n graphics-preview/Revert.command
           python3 graphics-preview/graphics.py stage --source EFI --output /tmp/preview-EFI --ocvalidate "$validator"
           git diff --exit-code -- EFI tools whateverxe
           cd dist

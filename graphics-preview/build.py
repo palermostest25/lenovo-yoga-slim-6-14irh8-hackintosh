@@ -44,7 +44,7 @@ def build():
     dist = ROOT / 'dist'
     dist.mkdir(exist_ok=True)
     output = dist / 'Lenovo-Yoga-WhateverXe-Preview.zip'
-    members = ['README-FIRST.md', 'COMPATIBILITY.md', 'VALIDATION.md', 'Install-Graphics.command', 'graphics.py',
+    members = ['README-FIRST.md', 'COMPATIBILITY.md', 'VALIDATION.md', 'Install-Graphics.command', 'Revert.command', 'graphics.py',
                'manifest.json', 'payload-sha256.json']
     with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as z:
         for n in members:

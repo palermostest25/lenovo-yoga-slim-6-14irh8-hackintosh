@@ -25,6 +25,7 @@ jobs:
           /tmp/oc/Utilities/ocvalidate/ocvalidate EFI/OC/config.plist
           OCVALIDATE=/tmp/oc/Utilities/ocvalidate/ocvalidate python3 -m unittest discover -s tests -v
           bash -n graphics-preview/Install-Graphics.command
+          bash -n graphics-preview/Revert.command
           (cd dist && shasum -a 256 -c SHA256SUMS.txt)
           version=$(python3 -c "import json; print(json.load(open('graphics-preview/manifest.json'))['version'])")
           # Per-run tag: do not replace any release, even when a workflow is rerun.

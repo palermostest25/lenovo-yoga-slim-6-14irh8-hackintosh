@@ -214,7 +214,7 @@ def oscheck():
         raise ValueError('Intel Darwin 25 required')
     print('Running macOS', v, run('/usr/bin/sw_vers', '-buildVersion').decode().strip())
     print('CPU:', run('/usr/sbin/sysctl', '-n', 'machdep.cpu.brand_string').decode().strip())
-    print('Running EFI cannot be inferred reliably. Select the test EFI explicitly using the boot picker.')
+    print('Running EFI cannot be inferred reliably. Select the intended EFI explicitly using the boot picker.')
 
 
 def status():
@@ -237,13 +237,13 @@ def install_efi(args):
         contents = ', '.join(p.name for p in (Path(mount) / 'EFI').iterdir()) if mount and (Path(mount) / 'EFI').is_dir() else '(unmounted or empty)'
         print(d['DeviceIdentifier'], d['YogaDiskModel'], d['YogaDiskSize'],
               'INTERNAL' if d['YogaInternal'] else 'EXTERNAL', 'EFI contents:', contents)
-    target = input('Type the test EFI device identifier shown above: ').strip()
+    target = input('Type the intended EFI device identifier shown above: ').strip()
     d = next((d for d in disks if d['DeviceIdentifier'] == target), None)
     if not d:
         raise ValueError('Unknown selection')
     print('Plan: official 0.8.7; AMFIAnchor 0.1.2 + injector; disable AMFIPass Mod; SIP 03080000;')
     print('remove custom keep/softsleep; AuxDim', 'enabled' if args.auxdim else 'disabled', '; preserve identity and unrelated files.')
-    print('Phase 2 after reboot installs Graphics 0.4.6 on the explicitly confirmed running test OS.')
+    print('Phase 2 after reboot installs Graphics 0.4.6 on the explicitly confirmed running OS.')
     if args.dry_run:
         if d.get('MountPoint'):
             with tempfile.TemporaryDirectory() as t:
@@ -252,15 +252,17 @@ def install_efi(args):
         else:
             print('No mount performed. Mount selected EFI manually and repeat preview to validate its config.')
         return
-    if d['YogaInternal']:
-        raise ValueError('First preview requires external test EFI. Internal installation is intentionally unsupported.')
+    if d['YogaInternal'] and not args.allow_internal:
+        raise ValueError('Internal EFI requires --allow-internal after preparing rollback; see README-FIRST.md')
     root = root_info()
     root_uuid = root.get('VolumeUUID')
     part_uuid = d.get('DiskUUID') or d.get('VolumeUUID')
     if not root_uuid or not part_uuid:
         raise ValueError('Stable root/partition UUID unavailable')
-    confirm('Confirm the currently booted macOS is your isolated test OS. Its volume name is ' + root.get('VolumeName', '?'), 'TEST ROOT')
-    confirm('Confirm independent known-good OS/EFI is bootable and the selected external EFI is ' + target, target)
+    if d['YogaInternal']:
+        confirm('Main-install test: external display may also fail. Confirm independent recovery OS/EFI and full backup are ready.', 'MAIN INSTALL')
+    confirm('Confirm the currently booted macOS is the installation you intend to modify. Its volume name is ' + root.get('VolumeName', '?'), 'MAIN ROOT' if d['YogaInternal'] else 'TEST ROOT')
+    confirm('Confirm independent known-good OS/EFI is bootable and the selected EFI is ' + target, target)
     mounted = not d.get('MountPoint')
     try:
         if mounted:
@@ -286,11 +288,14 @@ def install_efi(args):
         shutil.copytree(efi, backup)
         if tree(backup) != before:
             raise ValueError('Backup verification failed')
+        rollback_pkg = cache_rollback(backup)
         old = {e['BundlePath']: e['Enabled'] for e in original['Kernel']['Add']}
         state = dict(phase='backed-up', root_uuid=root_uuid, partition_uuid=part_uuid,
                      profile='official', version=MANIFEST['version'], backup_sha256=before,
                      old_enabled=old, old_sip=original['NVRAM']['Add'][GUID]['csr-active-config'].hex(),
-                     staged_sha256=tree(stage), graphics=MANIFEST['graphics'])
+                     staged_sha256=tree(stage), graphics=MANIFEST['graphics'],
+                     rollback=MANIFEST['rollback'], rollback_pkg=str(rollback_pkg),
+                     os_build=run('/usr/bin/sw_vers', '-buildVersion').decode().strip())
         record = session / 'state.json'
         record.write_text(json.dumps(state, indent=2))
         # Files are copied beside their destination and verified before rename. Config goes last.
@@ -320,7 +325,7 @@ def install_efi(args):
         state['phase'] = 'efi-installed-reboot-required'
         record.write_text(json.dumps(state, indent=2))
         print('EFI verified. Backup/state:', session)
-        print('Reboot manually, explicitly choose this external EFI and test OS. Then run phase 2.')
+        print('Reboot manually, explicitly choose the selected EFI and OS. Then run phase 2.')
     finally:
         if mounted:
             subprocess.run(['diskutil', 'unmount', target], check=False)
@@ -355,15 +360,16 @@ def package(args):
     bootargs = run('/usr/sbin/sysctl', '-n', 'kern.bootargs').decode().split()
     if any(a in bootargs for a in ('-wex-edp-keep', '-wex-edp-softsleep')) or any(a not in bootargs for a in ('-allow3d', '-disablegfxfirmware')):
         raise ValueError('Effective boot arguments do not match official profile')
-    print('Will install pinned Graphics 0.4.6 to the currently running isolated test OS; no EFI rollback can undo it.')
+    print('Will install pinned Graphics 0.4.6 to the explicitly confirmed running OS; no EFI rollback can undo it.')
     if args.dry_run:
         print('Prerequisites passed. No downloads or installation.')
         return
-    confirm('Current root is the intended test installation. Previous System/root Xe patches have been restored and independent recovery is ready.', 'INSTALL TEST ROOT')
+    confirm('Current root is the intended installation. Previous System/root Xe patches have been restored and independent recovery is ready.', 'INSTALL TEST ROOT')
     cache = STATE / 'downloads'
     cache.mkdir(exist_ok=True)
     dest = cache / 'WhateverXe-Graphics-0.4.6.pkg'
     fetch(MANIFEST['graphics']['url'], MANIFEST['graphics']['sha256'], dest)
+    state['package_touched'] = True
     state['phase'] = 'package-failed'
     record.write_text(json.dumps(state, indent=2))
     subprocess.run(['sudo', '/usr/sbin/installer', '-pkg', str(dest), '-target', '/'], check=True)
@@ -387,9 +393,181 @@ def check_updates():
     print('Keep the same profile. This preview never installs a latest upstream build or promotes stable automatically.')
 
 
+# Exact paths installed by Graphics 0.4.x; never traverse unrelated kexts.
+GRAPHICS_PATHS = tuple('/Library/Extensions/' + n + '.kext' for n in
+                       ('AppleIntelTGLCompat', 'AppleIntelTGLGraphics', 'AppleIntelTGLGraphicsFramebuffer')) + tuple(
+    '/Library/GPUBundles/' + n + '.bundle' for n in
+    ('AppleIntelTGLGraphicsGLDriver', 'AppleIntelTGLGraphicsMTLDriver', 'AppleIntelTGLGraphicsVADriver', 'XeCompilerAdapter', 'XeMetalCompiler')) + ('/Library/GPUBundles/XeOpenCL',)
+
+
+def baseline_check(efi):
+    required = {
+        'WhateverXe': '35c4d4a7dfa3005cf1cbc901661b780d6ee1f6fa80cb5bd6592a8545b1310322',
+        'AMFIPass': '2d36aeca1740b258e6bb0b66844b5bfb59a0edb7cdd9ef78206689e5d223d8dc'}
+    for name, sha in required.items():
+        if digest(efi / f'OC/Kexts/{name}.kext/Contents/MacOS/{name}') != sha:
+            raise ValueError('Automatic package revert supports only the known custom 0.7.0 / AMFIPass Mod baseline')
+    p = plistlib.loads((efi / 'OC/config.plist').read_bytes())
+    enabled = {e['BundlePath'] for e in p['Kernel']['Add'] if e['Enabled']}
+    if not {'WhateverXe.kext', 'AMFIPass.kext'} <= enabled or any(n in enabled for n in MANAGED[1:]):
+        raise ValueError('Baseline security configuration differs')
+
+
+def cache_rollback(efi):
+    baseline_check(efi)
+    for name in ('Common', 'Tahoe'):
+        receipt = pl('/usr/sbin/pkgutil', '--pkg-info-plist', 'org.b00t0x.WhateverXe.' + name)
+        if receipt.get('pkg-version') != '0.4.0':
+            raise ValueError('Prepare rollback requires installed Graphics 0.4.0 Common and Tahoe receipts')
+    for name in ('AppleIntelTGLGraphics', 'AppleIntelTGLGraphicsFramebuffer'):
+        if Path('/System/Library/Extensions/' + name + '.kext').exists():
+            raise ValueError('Legacy System patch detected; automatic rollback unsupported')
+    cache = STATE / 'downloads'
+    cache.mkdir(parents=True, exist_ok=True)
+    dest = cache / 'WhateverXe-Graphics-0.4.0.pkg'
+    old = MANIFEST['rollback']
+    if not dest.exists() or digest(dest) != old['sha256']:
+        fetch(old['url'], old['sha256'], dest)
+    print('Offline rollback package verified and cached before EFI modification.')
+    return dest
+
+
+def restore_stage(current, backup, output, expected):
+    if not expected or tree(backup) != expected:
+        raise ValueError('Original complete EFI backup is missing or corrupt')
+    baseline_check(backup)
+    if output.exists() or current.resolve() in output.resolve().parents:
+        raise ValueError('Restore stage must be new and outside live EFI')
+    tree(current)
+    shutil.copytree(current, output)
+    # Restore the original OpenCore tree as a unit; keep all other EFI vendors current.
+    # A complete copy of the pre-revert EFI is retained separately before any mutation.
+    shutil.rmtree(output / 'OC')
+    shutil.copytree(backup / 'OC', output / 'OC')
+    boot = output / 'BOOT'
+    if (backup / 'BOOT').exists():
+        if boot.exists():
+            shutil.rmtree(boot)
+        shutil.copytree(backup / 'BOOT', boot)
+    validate(output)
+
+
+def reinstall_original_pkg(pkg):
+    if digest(pkg) != MANIFEST['rollback']['sha256']:
+        raise ValueError('Cached rollback package integrity failure')
+    # Match the reviewed upstream uninstall file scope, without fetching/executing a shell script.
+    # The original pkg's own postinstall rebuilds AuxKC; do not rebuild an intermediate empty stack.
+    for name in GRAPHICS_PATHS:
+        subprocess.run(['sudo', '/bin/rm', '-rf', '--', name], check=True)
+    for component in ('Common', 'BigSur', 'Monterey', 'Ventura', 'Sonoma', 'Sequoia', 'Tahoe', 'AutoGraphics'):
+        ident = 'org.b00t0x.WhateverXe.' + component
+        if subprocess.run(['/usr/sbin/pkgutil', '--pkg-info', ident], capture_output=True).returncode == 0:
+            subprocess.run(['sudo', '/usr/sbin/pkgutil', '--forget', ident], check=True)
+    subprocess.run(['sudo', '/usr/sbin/installer', '-pkg', str(pkg), '-target', '/'], check=True)
+    for name in ('Common', 'Tahoe'):
+        if pl('/usr/sbin/pkgutil', '--pkg-info-plist', 'org.b00t0x.WhateverXe.' + name).get('pkg-version') != '0.4.0':
+            raise ValueError('Original package receipt verification failed; do not reboot')
+
+
+def revert(args):
+    oscheck()
+    records = sorted(STATE.glob('migration-*/state.json'))
+    if not records:
+        raise ValueError('No migration backups found for this user')
+    for i, r in enumerate(records):
+        s = json.loads(r.read_text())
+        print(i, r.parent.name, s['phase'])
+    idx = int(input('Select the ORIGINAL baseline migration to revert: '))
+    if idx < 0 or idx >= len(records):
+        raise ValueError('Invalid selection')
+    record = records[idx]
+    state = json.loads(record.read_text())
+    if root_info().get('VolumeUUID') != state['root_uuid']:
+        raise ValueError('Boot the same macOS installation used by this migration; refusing another root')
+    if state.get('os_build') and state['os_build'] != run('/usr/bin/sw_vers', '-buildVersion').decode().strip():
+        raise ValueError('macOS build changed; automatic package downgrade needs separate review')
+    backup = record.parent / 'backup-EFI'
+    if not state.get('backup_sha256') or tree(backup) != state['backup_sha256']:
+        raise ValueError('Missing/corrupt original EFI backup')
+    baseline_check(backup)
+    # Version 1 did not cache the rollback pkg. It can still revert a verified baseline,
+    # but must fetch the pinned original before touching anything (network required once).
+    pkg_changed = state.get('package_touched', False) or state['phase'] in (
+        'package-failed', 'package-installed-reboot-required', 'reverting-package', 'original-package-restored')
+    pkg = STATE / 'downloads/WhateverXe-Graphics-0.4.0.pkg'
+    if state.get('rollback') and state['rollback'] != MANIFEST['rollback']:
+        raise ValueError('Rollback package matrix differs')
+    matches = [d for d in discovery() if (d.get('DiskUUID') or d.get('VolumeUUID')) == state['partition_uuid']]
+    if len(matches) != 1:
+        raise ValueError('Original EFI partition UUID not uniquely found; no disk guessing')
+    d = matches[0]
+    print('Restore original OC/BOOT on', d['DeviceIdentifier'], '; preserve current other EFI vendor folders.')
+    print('Graphics 0.4.0 will be reinstalled with AuxKC rebuild.' if pkg_changed else 'Graphics package was not attempted; EFI-only restore.')
+    print('Original config/identity/boot args/SIP will return. Later changes inside OC/BOOT will be archived, then replaced.')
+    if args.dry_run:
+        if pkg_changed and (not pkg.exists() or digest(pkg) != MANIFEST['rollback']['sha256']):
+            print('Original package must be downloaded and verified before writes.')
+        print('Backup and target verified. No mounting, download or restore performed.')
+        return
+    confirm('Restore this migration on the same running OS? Keep independent recovery available; no automatic reboot.', 'REVERT')
+    if pkg_changed and (not pkg.exists() or digest(pkg) != MANIFEST['rollback']['sha256']):
+        pkg.parent.mkdir(parents=True, exist_ok=True)
+        fetch(MANIFEST['rollback']['url'], MANIFEST['rollback']['sha256'], pkg)
+    mounted = not d.get('MountPoint')
+    target = d['DeviceIdentifier']
+    try:
+        if mounted:
+            subprocess.run(['sudo', '/usr/sbin/diskutil', 'mount', target], check=True)
+        fresh = pl('/usr/sbin/diskutil', 'info', '-plist', target)
+        if (fresh.get('DiskUUID') or fresh.get('VolumeUUID')) != state['partition_uuid']:
+            raise ValueError('Partition changed')
+        efi = Path(fresh['MountPoint']) / 'EFI'
+        work = Path(tempfile.mkdtemp(prefix='revert-', dir=record.parent))
+        stage = work / 'restored-EFI'
+        restore_stage(efi, backup, stage, state['backup_sha256'])
+        validate(stage, args.ocvalidate)
+        before = tree(efi)
+        shutil.copytree(efi, work / 'before-revert-EFI')
+        if tree(work / 'before-revert-EFI') != before:
+            raise ValueError('Pre-revert backup failed')
+        if pkg_changed and state['phase'] != 'original-package-restored':
+            state['package_touched'] = True
+            state['phase'] = 'reverting-package'
+            record.write_text(json.dumps(state, indent=2))
+            reinstall_original_pkg(pkg)
+            state['phase'] = 'original-package-restored'
+            record.write_text(json.dumps(state, indent=2))
+        if tree(efi) != before:
+            raise ValueError('EFI changed while restoring package; stop and review before reboot')
+        for name in ('OC', 'BOOT'):
+            if not (stage / name).exists():
+                continue
+            pending = efi / (name + '.yoga-revert-new')
+            displaced = efi / (name + '.yoga-revert-old-' + work.name)
+            if pending.exists() or displaced.exists():
+                raise ValueError('Interrupted EFI restore detected; inspect before retry')
+            shutil.copytree(stage / name, pending)
+            if tree(pending) != tree(stage / name):
+                raise ValueError('Restore copy hash mismatch')
+            if (efi / name).exists():
+                (efi / name).rename(displaced)
+            pending.rename(efi / name)
+            if tree(efi / name) != tree(stage / name):
+                raise ValueError('Restored EFI verification failed')
+        validate(efi, args.ocvalidate)
+        state['phase'] = 'reverted-reboot-required'
+        record.write_text(json.dumps(state, indent=2))
+        print('Original EFI restored and verified.' + (' Graphics 0.4.0 installer/AuxKC rebuild succeeded.' if pkg_changed else ' Package unchanged.'))
+        print('Reboot manually through the restored EFI. Hardware recovery is not yet proven; old EFI should reapply its boot args/SIP.')
+    finally:
+        if mounted:
+            subprocess.run(['/usr/sbin/diskutil', 'unmount', target], check=False)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', nargs='?', choices=('status', 'efi', 'package', 'check', 'stage'))
+    parser.add_argument('action', nargs='?', choices=('status', 'efi', 'package', 'check', 'stage', 'revert'))
+    parser.add_argument('--allow-internal', action='store_true', help='Explicitly opt in to main-install test with pre-cached rollback')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--auxdim', action='store_true', help='Only after testing official brightness; retains existing AuxDim')
     parser.add_argument('--ocvalidate', help='Path to matching OpenCore ocvalidate (recommended)')
@@ -411,12 +589,17 @@ def main():
         return
     if platform.system() != 'Darwin':
         raise ValueError('Disk/package actions require macOS; use stage for offline validation')
+    if args.action == 'revert':
+        revert(args)
+        return
     if not args.action:
         status()
         print('1 Preview EFI changes (no writes)\n2 Install official EFI (phase 1)\n3 Install Graphics after reboot (phase 2)\n4 Check compatible releases\n5 Exit')
         choice = input('Choose [1]: ').strip() or '1'
         args.action = {'1': 'efi', '2': 'efi', '3': 'package', '4': 'check', '5': 'status'}.get(choice)
         args.dry_run = choice == '1'
+        if choice == '2':
+            args.allow_internal = input('Allow main/internal install with rollback? Type MAIN, or Return for external only: ').strip() == 'MAIN'
         if not args.action:
             raise ValueError('Invalid choice')
     {'status': status, 'efi': lambda: install_efi(args), 'package': lambda: package(args), 'check': check_updates}[args.action]()
