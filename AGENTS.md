@@ -11,9 +11,9 @@ with a patched WhateverXe (`whateverxe/patches`, on top of upstream 0.7.0 `d0b7f
 
 1. **Never retrain the internal panel.** It fails channel EQ at every rate and pattern; only the firmware-trained link works
    (`-wex-edp-keep`, `-wex-edp-softsleep`). Don't spend test boots on link-rate, TPS or bpc changes.
-2. **Never commit private identifiers.** PlatformInfo serial, MLB, SystemUUID and ROM stay placeholders. Check the repo before every commit.
+2. **Ready-to-use identity is intentional.** The owner explicitly authorized publishing generated SMBIOS serial/MLB/UUID/ROM values so the downloadable EFI works without plist editing. Keep this generated identity stable across builds. Do not replace it with placeholders or collect real hardware identifiers.
 3. **One change per test boot.** Every test costs the owner a reboot and a USB swap. Give an honest X/10 that a change works.
-4. **Validate every config change** with `ocvalidate` from OpenCore 1.0.x, and back up the owner's working EFI first.
+4. **Validate every config change** with `ocvalidate` from OpenCore 1.0.x, and preserve the owner's personalized config/changed graphics files off the EFI partition when modifying a live installation. Do not create full OC/EFI duplicates on the EFI partition.
 5. **Donor-dependent hooks.** Patches 0003 and 0011 check the exact offsets and prologues in `AppleIntelTGLGraphicsFramebuffer` 16.0.0 from WhateverXe Graphics 0.4.0
    (`hwRegsNeedUpdate +0x4F044`, `prepareToExitWake +0x25062`, `prepareToEnterWake +0x25A4E`, `disableDisplay(bool) +0x68900`, `setDPPowerState +0x1D8BC`).
    With a different Graphics package these hooks install nothing; re-derive them before updating.

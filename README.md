@@ -1,5 +1,7 @@
 # Lenovo Yoga Slim 6 (14IRH8, i7-13700H): macOS Tahoe with the internal OLED working
 
+**Want to reinstall macOS? Download the complete EFI ZIP from [Releases](https://github.com/palermostest25/lenovo-yoga-slim-6-14irh8-hackintosh/releases), titled “Complete EFI for macOS reinstall”.** It includes the whole EFI folder and a fixed generated SMBIOS identity, ready to copy. No config.plist identity editing is required. See [`reinstall/README-FIRST.md`](reinstall/README-FIRST.md).
+
 OpenCore EFI for a Lenovo Yoga Slim 6 with an i7-13700H and Iris Xe graphics (`8086:A7A0`), running macOS Tahoe 26.7.2.
 The graphics run through [WhateverXe](https://github.com/b00t0x/WhateverXe) + [WhateverXe Graphics](https://github.com/b00t0x/WhateverXe-Graphics) 0.4.0,
 with the patches in [`whateverxe/patches`](whateverxe/patches).
@@ -106,8 +108,7 @@ Everything else (SMBIOS `MacBookPro16,2`, other kexts, ACPI, quirks) is unchange
 
 ## Setup
 
-1. Fill in **PlatformInfo → Generic** in `EFI/OC/config.plist`. In this repo the serial, MLB, UUID and ROM are placeholders.
-   Keep `SystemProductName = MacBookPro16,2`. Generate values with `macserial -m MacBookPro16,2 -n 1` (or GenSMBIOS), use `uuidgen` for the UUID, and use the Ethernet or Wi-Fi MAC address for the ROM.
+1. The repository's **PlatformInfo → Generic** values are already generated and filled in for MacBookPro16,2. They are intentionally included at the owner's request so the complete EFI download can be copied directly. Keep them stable across your own reinstalls; builds do not regenerate them.
 2. OpenCore `UEFI > Output > Resolution` must stay **`Max`**, so the firmware leaves the panel at native 1920x1200.
 3. Copy `EFI/` to the USB stick or the internal disk's EFI partition.
 4. In macOS, install **WhateverXe Graphics 0.4.0** (the pkg), then reboot. The keep patch checks the exact Apple driver from that package. With another version it switches itself off, and the internal panel stays dark.

@@ -1400,14 +1400,14 @@
 			<key>AdviseFeatures</key>
 			<false/>
 			<key>MLB</key>
-			<string>REPLACE_WITH_YOUR_MLB</string>
+			<string>C02135701QXP8PGJC</string>
 			<key>MaxBIOSVersion</key>
 			<false/>
 			<key>ProcessorType</key>
 			<integer>3841</integer>
 			<key>ROM</key>
 			<data>
-			AAAAAAAA
+			At8l3Fve
 			</data>
 			<key>SpoofVendor</key>
 			<true/>
@@ -1416,9 +1416,9 @@
 			<key>SystemProductName</key>
 			<string>MacBookPro16,2</string>
 			<key>SystemSerialNumber</key>
-			<string>REPLACE_WITH_YOUR_SERIAL</string>
+			<string>C02G9DY5ML7H</string>
 			<key>SystemUUID</key>
-			<string>00000000-0000-0000-0000-000000000000</string>
+			<string>B40D8D70-AEF9-47F2-A57F-4013908DB9C9</string>
 		</dict>
 		<key>UpdateDataHub</key>
 		<true/>

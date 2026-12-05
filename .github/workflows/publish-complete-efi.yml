@@ -1,0 +1,33 @@
+name: Publish complete reinstall EFI
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Validate and package complete EFI
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fLsS --proto '=https' https://github.com/acidanthera/OpenCorePkg/releases/download/1.0.8/OpenCore-1.0.8-RELEASE.zip -o /tmp/oc.zip
+          python3 -c "import hashlib; assert hashlib.sha256(open('/tmp/oc.zip','rb').read()).hexdigest() == '2011e8b7216ecb2645d97ea710df965947edd406846e92050b9bc4190be6d27b'"
+          unzip -q /tmp/oc.zip 'Utilities/ocvalidate/*' -d /tmp/oc
+          chmod +x /tmp/oc/Utilities/ocvalidate/ocvalidate.linux
+          /tmp/oc/Utilities/ocvalidate/ocvalidate.linux EFI/OC/config.plist
+          python3 -m py_compile reinstall/*.py
+          bash -n reinstall/Install-Known-Good-Graphics.command
+          python3 reinstall/build.py
+          (cd dist && sha256sum -c EFI-SHA256SUMS.txt)
+      - name: Publish new complete EFI download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          tag="v0.2.0-reinstall.run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" dist/Lenovo-Yoga-Slim6-Known-Good-EFI.zip dist/EFI-SHA256SUMS.txt --target "$GITHUB_SHA" --prerelease --latest=false --title 'Complete EFI for macOS reinstall — original OLED setup' --notes-file reinstall/RELEASE-NOTES.md
