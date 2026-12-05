@@ -1,0 +1,26 @@
+name: Report graphics candidates (never install)
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '21 8 * * 1'
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Compare published releases with approved matrix
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          m=json.load(open('graphics-preview/manifest.json'))
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as report:
+              report.write('# Candidates for review only\n\nNo installation or stable promotion is performed. Panel, package and donor compatibility must be reviewed before editing the manifest.\n\n')
+              for key, repo in [('wex','b00t0x/WhateverXe'),('graphics','b00t0x/WhateverXe-Graphics'),('anchor','b00t0x/AMFIAnchor')]:
+                  req=urllib.request.Request('https://api.github.com/repos/'+repo+'/releases/latest', headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'], 'Accept':'application/vnd.github+json'})
+                  with urllib.request.urlopen(req,timeout=30) as r: d=json.load(r)
+                  report.write(f"- {repo}: approved {m[key]['version']}; candidate [{d['tag_name']}]({d['html_url']})\n")
+          PY

@@ -1,0 +1,39 @@
+name: Graphics preview validation
+on:
+  push:
+    paths: ['graphics-preview/**', 'tests/**', '.github/workflows/graphics-preview.yml']
+  pull_request:
+    paths: ['graphics-preview/**', 'tests/**', '.github/workflows/graphics-preview.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Build pinned redistributable overlay
+        run: python3 graphics-preview/build.py
+      - name: Fetch checksum-pinned schema validator
+        shell: bash
+        run: |
+          curl -fLsS --proto '=https' --tlsv1.2 https://github.com/acidanthera/OpenCorePkg/releases/download/1.0.8/OpenCore-1.0.8-RELEASE.zip -o /tmp/oc.zip
+          python3 -c "import hashlib; assert hashlib.sha256(open('/tmp/oc.zip','rb').read()).hexdigest() == '2011e8b7216ecb2645d97ea710df965947edd406846e92050b9bc4190be6d27b'"
+          unzip -q /tmp/oc.zip 'Utilities/ocvalidate/*' -d /tmp/oc
+          chmod +x /tmp/oc/Utilities/ocvalidate/ocvalidate*
+      - name: Validate original and transformed EFI, fixtures, and archive
+        shell: bash
+        run: |
+          validator=/tmp/oc/Utilities/ocvalidate/ocvalidate
+          if [ "$RUNNER_OS" = Linux ]; then validator="$validator.linux"; fi
+          "$validator" EFI/OC/config.plist
+          OCVALIDATE="$validator" python3 -m unittest discover -s tests -v
+          python3 -m py_compile graphics-preview/*.py tests/*.py
+          bash -n graphics-preview/Install-Graphics.command
+          python3 graphics-preview/graphics.py stage --source EFI --output /tmp/preview-EFI --ocvalidate "$validator"
+          git diff --exit-code -- EFI tools whateverxe
+          cd dist
+          shasum -a 256 -c SHA256SUMS.txt

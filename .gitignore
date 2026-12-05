@@ -1,2 +1,7 @@
+__pycache__/
+graphics-preview/payload/
+graphics-preview/payload-sha256.json
+graphics-preview/licenses/
+dist/
 .DS_Store
 ._*

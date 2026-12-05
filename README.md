@@ -152,3 +152,7 @@ This repo's binary: `WhateverXe` SHA256 `35c4d4a7dfa3005cf1cbc901661b780d6ee1f6f
 - [lshbluesky](https://github.com/lshbluesky/IntelBluetoothFirmware): IntelBluetoothFirmware / IntelBTPatcher for Tahoe
 - acidanthera (OpenCore, Lilu, VirtualSMC, AppleALC, BlueToolFixup), OpenIntelWireless, VoodooI2C, USBToolBox, YogaSMC and the other kext authors
 - WhateverXe and AuxDim are BSD-licensed; see their repositories
+
+## Official graphics preview
+
+An optional isolated external test/updater is in [`graphics-preview/README-FIRST.md`](graphics-preview/README-FIRST.md). [Download prereleases](https://github.com/palermostest25/lenovo-yoga-slim-6-14irh8-hackintosh/releases). The known-good EFI above is unchanged. Official 0.8.7 + Graphics 0.4.6 is **not hardware-verified** on this Yoga; read the compatibility audit and recovery steps first. Run `Install-Graphics.command` from the release ZIP. No built OLED fallback is offered yet.

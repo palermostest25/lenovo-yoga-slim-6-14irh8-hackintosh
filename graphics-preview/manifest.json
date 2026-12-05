@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "channel": "preview",
+  "version": "0.2.0-graphics-preview.1",
+  "hardware_tested": false,
+  "profile": "official",
+  "os": {"major": 26, "minimum": "26.7", "expected": "26.7.2", "darwin": 25},
+  "wex": {"version": "0.8.7", "commit": "9092eb48c4865df1136d5f472339ae5c8c735e5c", "url": "https://github.com/b00t0x/WhateverXe/releases/download/0.8.7/WhateverXe-0.8.7-RELEASE.zip", "sha256": "0d4de812b16fd5cce661383a40db1c064d31fcd612858a04536bd29d9d3773b9"},
+  "anchor": {"version": "0.1.2", "commit": "a53eb2f4187ea7c83163ef68c21288d8fa1781f1", "url": "https://github.com/b00t0x/AMFIAnchor/releases/download/0.1.2/AMFIAnchor-0.1.2-Release.zip", "sha256": "7c4f416bf97e599cf9fe85347ad55a3c454e0eb9944a439a1b04ad16e8beb8bd"},
+  "graphics": {"version": "0.4.6", "commit": "85767abfcebaa200b4fee22a1a198d08c9bdb1b0", "url": "https://github.com/b00t0x/WhateverXe-Graphics/releases/download/v0.4.6/WhateverXe-Graphics-0.4.6.pkg", "sha256": "70d5045937c3d34dabf6c5b7faf001bec904f6c64b6c1d4d0d350bea62200933"},
+  "fallback": {"available": false, "candidate_commit": "a4ee009885ddd99617ad4d21c801107b5be2c106", "reason": "Not built or donor-validated here; reported with Graphics 0.4.5 on a different Lenovo. Do not mix with 0.4.6."},
+  "updates": "https://api.github.com/repos/palermostest25/lenovo-yoga-slim-6-14irh8-hackintosh/releases"
+}
