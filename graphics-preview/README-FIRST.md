@@ -41,3 +41,5 @@ The copy implementation now handles macOS metadata on FAT separately from boot f
 - FAT updates are not atomic. Original graphics files/config are saved off EFI; no full pre-revert EFI clone is made. For an interrupted rename or failed restore, use the independent backup rather than guessing which folders to delete.
 
 Read **COMPATIBILITY.md** for the eleven-patch audit and **VALIDATION.md** for verification limits. OLED fallback is not built/included. Hardware tests still needed: cold boot/restart, Metal, brightness, scaling, display sleep, existing lid/hibernate, external outputs, djay/video and Wi-Fi/Bluetooth/USB/audio. Keep the existing hibernation workaround unless deliberately testing system sleep.
+
+Downloads now show a progress bar and retry stalled transfers. A complete matching cached download is reused. The package installation announces when it starts and shows verbose installer progress. If an older version appears stuck, inspect its process before starting another copy; do not run two installers concurrently.

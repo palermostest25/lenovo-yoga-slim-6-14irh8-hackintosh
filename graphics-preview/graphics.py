@@ -99,13 +99,25 @@ def confirm(message, expected):
 def fetch(url, sha, dest):
     if not url.startswith('https://') or not re.fullmatch('[0-9a-f]{64}', sha):
         raise ValueError('Unpinned download')
-    with urllib.request.urlopen(url, timeout=90) as source, open(dest, 'wb') as out:
-        if not source.geturl().startswith('https://'):
-            raise ValueError('Insecure redirect')
-        shutil.copyfileobj(source, out)
-    if digest(dest) != sha:
-        dest.unlink()
-        raise ValueError('Download checksum mismatch')
+    dest = Path(dest)
+    if dest.is_file() and digest(dest) == sha:
+        print('Using downloaded', dest.name, flush=True)
+        return
+    partial = dest.with_name(dest.name + '.download')
+    print('Downloading ' + dest.name + '...', flush=True)
+    try:
+        subprocess.run([
+            '/usr/bin/curl', '--fail', '--location', '--proto', '=https', '--proto-redir', '=https',
+            '--connect-timeout', '20', '--speed-limit', '1024', '--speed-time', '45',
+            '--max-time', '600', '--retry', '2', '--retry-delay', '2', '--progress-bar',
+            '--output', str(partial), url], check=True)
+    except subprocess.CalledProcessError as error:
+        raise ValueError('Download stalled or failed. No package was installed; run again to retry.') from error
+    if digest(partial) != sha:
+        partial.unlink()
+        raise ValueError('Download incomplete or changed; please retry')
+    partial.replace(dest)
+    print('Download complete.', flush=True)
 
 
 def extract(archive, destination):
@@ -414,15 +426,16 @@ def package(args):
     if args.dry_run:
         print('Prerequisites passed. No downloads or installation.')
         return
-    confirm('Current root is the intended installation. Previous System/root Xe patches have been restored and independent recovery is ready.', 'INSTALL TEST ROOT')
+    confirm('Install Graphics 0.4.6 on this macOS installation now?', None)
     cache = STATE / 'downloads'
     cache.mkdir(exist_ok=True)
     dest = cache / 'WhateverXe-Graphics-0.4.6.pkg'
     fetch(MANIFEST['graphics']['url'], MANIFEST['graphics']['sha256'], dest)
+    print('Starting the macOS package installer. Enter your administrator password if asked.', flush=True)
     state['package_touched'] = True
     state['phase'] = 'package-failed'
     record.write_text(json.dumps(state, indent=2))
-    subprocess.run(['sudo', '/usr/sbin/installer', '-pkg', str(dest), '-target', '/'], check=True)
+    subprocess.run(['sudo', '/usr/sbin/installer', '-pkg', str(dest), '-target', '/', '-verboseR'], check=True)
     state['phase'] = 'package-installed-reboot-required'
     record.write_text(json.dumps(state, indent=2))
     print('Package installer succeeded. Reboot manually; run diagnostics and hardware tests. Not hardware-verified.')
