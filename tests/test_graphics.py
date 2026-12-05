@@ -1,5 +1,6 @@
 import copy
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -15,9 +16,19 @@ spec = importlib.util.spec_from_file_location('graphics', ROOT / 'graphics-previ
 g = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(g)
 
+# These migration tests require the historical 0.7.0 graphics baseline.
+LEGACY_COMMIT = "d2a8978d01fefad50aef33fe1239da01d2a17a4b"
+LEGACY_WORKSPACE = tempfile.TemporaryDirectory(prefix="yoga-legacy-")
+with zipfile.ZipFile(io.BytesIO(subprocess.check_output(
+    ["git", "archive", "--format=zip", LEGACY_COMMIT, "EFI"], cwd=ROOT,
+))) as archive:
+    archive.extractall(LEGACY_WORKSPACE.name)
+LEGACY_EFI = Path(LEGACY_WORKSPACE.name) / "EFI"
+
+
 class MigrationTests(unittest.TestCase):
     def setUp(self):
-        self.original = plistlib.loads((ROOT / 'EFI/OC/config.plist').read_bytes())
+        self.original = plistlib.loads((LEGACY_EFI / 'OC/config.plist').read_bytes())
 
     def test_allowlist_and_idempotence(self):
         out = g.transform(self.original)
@@ -63,12 +74,12 @@ class MigrationTests(unittest.TestCase):
             g.transform(p)
 
     def test_real_stage_backup_restore_and_unrelated_files(self):
-        before = g.tree(ROOT / 'EFI')
+        before = g.tree(LEGACY_EFI)
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             import shutil
             source = t / 'EFI'
-            shutil.copytree(ROOT / 'EFI', source)
+            shutil.copytree(LEGACY_EFI, source)
             (source / 'Microsoft').mkdir()
             (source / 'Microsoft/untouched').write_bytes(b'windows fixture')
             snapshot = g.tree(source)
@@ -85,7 +96,7 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(g.tree(source), snapshot)
             (backup / 'OC/config.plist').write_bytes(b'corrupt')
             self.assertNotEqual(g.tree(backup), snapshot)
-        self.assertEqual(g.tree(ROOT / 'EFI'), before)
+        self.assertEqual(g.tree(LEGACY_EFI), before)
 
     def test_no_recursive_stage(self):
         with tempfile.TemporaryDirectory() as t:
@@ -106,7 +117,7 @@ class MigrationTests(unittest.TestCase):
             payload = json.loads((g.BASE / 'payload-sha256.json').read_text())
             with patch.object(g, 'tree', return_value={'tampered': 'bad'}):
                 with self.assertRaises(ValueError):
-                    g.prepare(ROOT / 'EFI', t / 'stage')
+                    g.prepare(LEGACY_EFI, t / 'stage')
 
     def test_discovery_physical_efi_only(self):
         def fake(*args):

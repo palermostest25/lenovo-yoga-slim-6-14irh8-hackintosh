@@ -6,14 +6,14 @@ import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
-from test_graphics import g, ROOT
+from test_graphics import LEGACY_EFI, g
 
 class RevertTests(unittest.TestCase):
     def test_original_baseline_and_tamper_refusal(self):
-        g.baseline_check(ROOT / 'EFI')
+        g.baseline_check(LEGACY_EFI)
         with tempfile.TemporaryDirectory() as t:
             backup = Path(t) / 'EFI'
-            shutil.copytree(ROOT / 'EFI', backup)
+            shutil.copytree(LEGACY_EFI, backup)
             (backup / 'OC/Kexts/WhateverXe.kext/Contents/MacOS/WhateverXe').write_bytes(b'wrong')
             with self.assertRaises(ValueError):
                 g.baseline_check(backup)
@@ -21,17 +21,17 @@ class RevertTests(unittest.TestCase):
     def test_restore_stage_preserves_other_vendors_and_identity(self):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
-            g.prepare(ROOT / 'EFI', t / 'current')
+            g.prepare(LEGACY_EFI, t / 'current')
             (t / 'current/Microsoft').mkdir()
             (t / 'current/Microsoft/bootmgfw.efi').write_bytes(b'windows current')
             before = g.tree(t / 'current')
-            g.restore_stage(t / 'current', ROOT / 'EFI', t / 'restored', g.tree(ROOT / 'EFI'))
+            g.restore_stage(t / 'current', LEGACY_EFI, t / 'restored', g.tree(LEGACY_EFI))
             self.assertEqual(g.tree(t / 'current'), before)
-            self.assertEqual(g.tree(t / 'restored/OC'), g.tree(ROOT / 'EFI/OC'))
+            self.assertEqual(g.tree(t / 'restored/OC'), g.tree(LEGACY_EFI / 'OC'))
             self.assertEqual((t / 'restored/Microsoft/bootmgfw.efi').read_bytes(), b'windows current')
-            bad = dict(g.tree(ROOT / 'EFI')); bad['OC/config.plist'] = 'tampered'
+            bad = dict(g.tree(LEGACY_EFI)); bad['OC/config.plist'] = 'tampered'
             with self.assertRaises(ValueError):
-                g.restore_stage(t / 'current', ROOT / 'EFI', t / 'bad', bad)
+                g.restore_stage(t / 'current', LEGACY_EFI, t / 'bad', bad)
 
     def test_invalid_original_pkg_never_removes_files(self):
         with tempfile.TemporaryDirectory() as t:
@@ -45,8 +45,8 @@ class RevertTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             session = t / 'state/migration-original'; session.mkdir(parents=True)
-            shutil.copytree(ROOT / 'EFI', session / 'backup-EFI')
-            g.prepare(ROOT / 'EFI', t / 'volume/EFI')
+            shutil.copytree(LEGACY_EFI, session / 'backup-EFI')
+            g.prepare(LEGACY_EFI, t / 'volume/EFI')
             before = g.tree(t / 'volume/EFI')
             pkg = t / 'state/downloads/WhateverXe-Graphics-0.4.0.pkg'
             pkg.parent.mkdir(); pkg.write_bytes(b'fixture')
@@ -65,7 +65,7 @@ class RevertTests(unittest.TestCase):
     def test_revert_dry_run_does_not_download_or_mount(self):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t); session=t / 'migration-original'; session.mkdir()
-            shutil.copytree(ROOT / 'EFI', session / 'backup-EFI')
+            shutil.copytree(LEGACY_EFI, session / 'backup-EFI')
             state = dict(phase='package-failed', root_uuid='root', partition_uuid='efi', backup_sha256=g.tree(session / 'backup-EFI'))
             (session / 'state.json').write_text(json.dumps(state))
             with patch.object(g, 'installed_graphics_versions', return_value={}), patch.object(g, 'STATE', t), patch.object(g, 'oscheck'), patch.object(g, 'root_info', return_value={'VolumeUUID':'root'}), patch.object(g, 'discovery', return_value=[dict(DeviceIdentifier='disk9s1', DiskUUID='efi')]), patch('builtins.input', return_value='0'), patch.object(g, 'fetch') as fetch, patch.object(g.subprocess, 'run') as run:

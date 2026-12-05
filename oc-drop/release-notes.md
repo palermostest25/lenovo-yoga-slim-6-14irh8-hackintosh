@@ -1,3 +1,6 @@
-From Windows, extract the ZIP and replace `EFI\OC` on the EFI partition you boot macOS from. Keep Graphics **0.4.6** installed.
+Full EFI for the Lenovo Yoga Slim 6 14IRH8 with the i7-13700H and 1920×1200 OLED. This release uses the exact `OC` folder the owner confirmed on their Yoga, paired with the existing `BOOT` files.
 
-This build keeps the Yoga OLED firmware link through 0.8.7’s existing mode hook. It includes the fork’s EDID and display blanking fixes and the Yoga’s scaling fixes. The prior build could hook the same driver function twice. The changes have yet to boot on the physical Yoga.
+- **From Windows**, extract `Yoga-EFI.zip` and replace `EFI\OC` on your macOS boot partition. Keep Graphics **0.4.6** installed.
+- **For a fresh macOS installation**, copy the complete `EFI` folder to your installer USB's EFI partition. Install Graphics 0.4.6 after booting the installed system through OpenCore. [Graphics 0.4.6 package](https://github.com/b00t0x/WhateverXe-Graphics/releases/download/v0.4.6/WhateverXe-Graphics-0.4.6.pkg)
+
+Includes WhateverXe **0.8.7** with the Yoga OLED link, scaling and display blanking patches, plus AMFIAnchor **0.1.2** and AuxDim. Full system sleep remains unconfirmed on the current build. [Setup and update instructions](https://github.com/palermostest25/lenovo-yoga-slim-6-14irh8-hackintosh#readme)

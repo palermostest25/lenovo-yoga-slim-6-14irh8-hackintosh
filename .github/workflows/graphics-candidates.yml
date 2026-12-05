@@ -1,26 +1,81 @@
-name: Report graphics candidates (never install)
+name: Build a WhateverXe update
 on:
   workflow_dispatch:
+    inputs:
+      rebuild_current:
+        description: Rebuild the current version when upstream has no newer release
+        type: boolean
+        default: false
   schedule:
     - cron: '21 8 * * 1'
 permissions:
   contents: read
+
 jobs:
-  report:
+  check:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.upstream.outputs.version }}
+      commit: ${{ steps.upstream.outputs.commit }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - name: Compare published releases with approved matrix
+      - name: Find a matching upstream release
+        id: upstream
         env:
           GH_TOKEN: ${{ github.token }}
+          REBUILD_CURRENT: ${{ inputs.rebuild_current }}
+        run: python3 oc-drop/candidate.py
+
+  build:
+    needs: check
+    if: needs.check.outputs.commit != ''
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: b00t0x/WhateverXe
+          ref: ${{ needs.check.outputs.commit }}
+          path: wex-build
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: acidanthera/MacKernelSDK
+          ref: 05094e5e88cec7caedbfb35e8449ed0db94bf95b
+          path: wex-build/MacKernelSDK
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: acidanthera/Lilu
+          ref: e4748cc081bf060302c7d3c44a643ce1d11b7e1d
+          path: wex-build/dependencies/Lilu
+          persist-credentials: false
+      - name: Apply the Yoga patches and build WhateverXe
+        working-directory: wex-build
+        shell: bash
         run: |
-          python3 - <<'PY'
-          import json, os, urllib.request
-          m=json.load(open('graphics-preview/manifest.json'))
-          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as report:
-              report.write('# Candidates for review only\n\nNo installation or stable promotion is performed. Panel, package and donor compatibility must be reviewed before editing the manifest.\n\n')
-              for key, repo in [('wex','b00t0x/WhateverXe'),('graphics','b00t0x/WhateverXe-Graphics'),('anchor','b00t0x/AMFIAnchor')]:
-                  req=urllib.request.Request('https://api.github.com/repos/'+repo+'/releases/latest', headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'], 'Accept':'application/vnd.github+json'})
-                  with urllib.request.urlopen(req,timeout=30) as r: d=json.load(r)
-                  report.write(f"- {repo}: approved {m[key]['version']}; candidate [{d['tag_name']}]({d['html_url']})\n")
-          PY
+          git config user.name 'Yoga build'
+          git config user.email 'build@localhost'
+          if ! git am "$GITHUB_WORKSPACE"/oc-drop/patches/*.patch; then
+            echo 'The Yoga patches need updating for this release. No EFI was generated.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          mkdir -p Lilu.kext/Contents/Resources
+          ln -s "$PWD/dependencies/Lilu/Lilu/Headers" Lilu.kext/Contents/Resources/Headers
+          ln -s "$PWD/dependencies/Lilu/Lilu/Library" Lilu.kext/Contents/Resources/Library
+          python3 tools/build.py --release --output yoga-build
+      - name: Package the complete EFI
+        env:
+          WEX_VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          python3 oc-drop/package.py --kext wex-build/yoga-build/WhateverXe.kext \
+            --version "$WEX_VERSION" --output dist/Yoga-EFI-Candidate.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Yoga-EFI-WhateverXe-${{ needs.check.outputs.version }}
+          path: dist/Yoga-EFI-Candidate.zip
+          if-no-files-found: error
+      - name: Explain how to get the candidate
+        run: |
+          echo 'Download the full EFI under **Artifacts**. This candidate needs a boot on the Yoga before replacing the stable release.' >> "$GITHUB_STEP_SUMMARY"

@@ -6,14 +6,14 @@ import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
-from test_graphics import g, ROOT
+from test_graphics import LEGACY_EFI, g
 
 class ManualPackageTests(unittest.TestCase):
     def test_manual_install_receipts_force_package_restore_before_efi(self):
         with tempfile.TemporaryDirectory() as t:
             t=Path(t); session=t/'state/migration-original'; session.mkdir(parents=True)
-            backup=session/'backup-EFI';g.save_graphics_rollback(ROOT/'EFI',backup)
-            g.prepare(ROOT/'EFI',t/'volume/EFI')
+            backup=session/'backup-EFI';g.save_graphics_rollback(LEGACY_EFI,backup)
+            g.prepare(LEGACY_EFI,t/'volume/EFI')
             state=dict(phase='efi-installed-reboot-required',root_uuid='root',partition_uuid='efi',backup_sha256=g.tree(backup))
             (session/'state.json').write_text(json.dumps(state))
             pkg=t/'state/downloads/WhateverXe-Graphics-0.4.0.pkg';pkg.parent.mkdir();pkg.write_bytes(b'fixture')

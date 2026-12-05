@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
-from test_graphics import g, ROOT
+from test_graphics import LEGACY_EFI, g
 
 class FatCopyTests(unittest.TestCase):
     def test_metadata_is_specific_and_corruption_still_fails(self):
@@ -38,8 +38,8 @@ class FatCopyTests(unittest.TestCase):
     def test_inspector_certifies_only_unchanged_boot_files_and_never_mounts(self):
         with tempfile.TemporaryDirectory() as t:
             t=Path(t); session=t/'state/migration-test'; session.mkdir(parents=True)
-            shutil.copytree(ROOT/'EFI',session/'backup-EFI')
-            shutil.copytree(ROOT/'EFI',t/'volume/EFI')
+            shutil.copytree(LEGACY_EFI,session/'backup-EFI')
+            shutil.copytree(LEGACY_EFI,t/'volume/EFI')
             pending=t/'volume/EFI/OC/Kexts/WhateverXe.kext.yoga-new'; pending.mkdir()
             (pending/'junk').write_bytes(b'partial')
             state=dict(phase='copying',partition_uuid='fixture',backup_sha256=g.tree(session/'backup-EFI'))
@@ -82,7 +82,7 @@ class SimpleInstallTests(unittest.TestCase):
         import argparse, plistlib
         with tempfile.TemporaryDirectory() as t:
             t=Path(t); volume=t/'volume'; volume.mkdir()
-            shutil.copytree(ROOT/'EFI',volume/'EFI')
+            shutil.copytree(LEGACY_EFI,volume/'EFI')
             p=plistlib.loads((volume/'EFI/OC/config.plist').read_bytes())
             # Synthetic local fixture, never a real identifier.
             p['PlatformInfo']['Generic'].update(SystemSerialNumber='FIXTURE',MLB='FIXTURE',SystemUUID='fixture-uuid',ROM=b'fixture')

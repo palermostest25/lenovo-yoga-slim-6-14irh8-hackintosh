@@ -6,15 +6,15 @@ import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
-from test_graphics import g, ROOT
+from test_graphics import LEGACY_EFI, g
 
 class SpaceTests(unittest.TestCase):
     def test_only_recorded_installer_duplicates_are_removed(self):
         with tempfile.TemporaryDirectory() as t:
             t=Path(t); state=t/'state/migration-original';state.mkdir(parents=True)
-            backup=state/'backup-EFI';g.save_graphics_rollback(ROOT/'EFI',backup)
+            backup=state/'backup-EFI';g.save_graphics_rollback(LEGACY_EFI,backup)
             (state/'state.json').write_text(json.dumps(dict(partition_uuid='ours',backup_sha256=g.tree(backup))))
-            shutil.copytree(ROOT/'EFI',t/'EFI')
+            shutil.copytree(LEGACY_EFI,t/'EFI')
             owned=t/'EFI/OC.yoga-revert-new';owned.mkdir();(owned/'large').write_bytes(b'old copy')
             unknown=t/'EFI/OC.yoga-revert-old-unknown';unknown.mkdir();(unknown/'keep').write_bytes(b'unknown')
             (t/'EFI/Microsoft').mkdir();(t/'EFI/Microsoft/boot').write_bytes(b'windows')
@@ -28,15 +28,15 @@ class SpaceTests(unittest.TestCase):
 
     def test_slim_revert_does_not_clone_opencore_or_touch_identity(self):
         with tempfile.TemporaryDirectory() as t:
-            t=Path(t); backup=t/'slim';g.save_graphics_rollback(ROOT/'EFI',backup)
-            g.prepare(ROOT/'EFI',t/'EFI')
+            t=Path(t); backup=t/'slim';g.save_graphics_rollback(LEGACY_EFI,backup)
+            g.prepare(LEGACY_EFI,t/'EFI')
             other=g.digest(t/'EFI/OC/OpenCore.efi')
             g.restore_graphics_in_place(t/'EFI',backup,g.tree(backup))
             self.assertEqual(g.digest(t/'EFI/OC/OpenCore.efi'),other)
-            self.assertEqual(g.digest(t/'EFI/OC/config.plist'),g.digest(ROOT/'EFI/OC/config.plist'))
+            self.assertEqual(g.digest(t/'EFI/OC/config.plist'),g.digest(LEGACY_EFI / 'OC/config.plist'))
             self.assertFalse(list((t/'EFI').glob('*.yoga-*')))
             for name in g.MANAGED:
-                original=ROOT/'EFI/OC/Kexts'/name; dest=t/'EFI/OC/Kexts'/name
+                original=LEGACY_EFI / 'OC/Kexts'/name; dest=t/'EFI/OC/Kexts'/name
                 self.assertEqual(dest.exists(),original.exists())
                 if original.exists(): self.assertEqual(g.tree(dest),g.tree(original))
 
@@ -45,9 +45,9 @@ class SpaceTests(unittest.TestCase):
         mount=Path(os.environ['FAT_TEST_MOUNT'])
         with tempfile.TemporaryDirectory() as t, tempfile.TemporaryDirectory(dir=mount) as fat:
             t=Path(t);fat=Path(fat)
-            g.prepare(ROOT/'EFI',fat/'EFI')
+            g.prepare(LEGACY_EFI,fat/'EFI')
             record=t/'state/migration-original';record.mkdir(parents=True)
-            backup=record/'backup-EFI';g.save_graphics_rollback(ROOT/'EFI',backup)
+            backup=record/'backup-EFI';g.save_graphics_rollback(LEGACY_EFI,backup)
             (record/'state.json').write_text(json.dumps(dict(partition_uuid='efi',backup_sha256=g.tree(backup))))
             pending=fat/'EFI/OC.yoga-revert-new';pending.mkdir()
             with (pending/'old-partial-copy').open('wb') as f:
@@ -61,9 +61,9 @@ class SpaceTests(unittest.TestCase):
             with patch.object(g,'STATE',t/'state'):
                 g.clean_owned_efi_artifacts(fat/'EFI','efi')
             free=shutil.disk_usage(fat).free
-            full_oc=sum(p.stat().st_size for p in (ROOT/'EFI/OC').rglob('*') if p.is_file())
+            full_oc=sum(p.stat().st_size for p in (LEGACY_EFI / 'OC').rglob('*') if p.is_file())
             self.assertLess(free,full_oc) # full OC duplication cannot fit
             g.restore_graphics_in_place(fat/'EFI',backup,g.tree(backup))
-            self.assertEqual(g.digest(fat/'EFI/OC/config.plist'),g.digest(ROOT/'EFI/OC/config.plist'))
+            self.assertEqual(g.digest(fat/'EFI/OC/config.plist'),g.digest(LEGACY_EFI / 'OC/config.plist'))
             self.assertFalse(pending.exists())
             print('Nearly-full FAT: small graphics revert succeeded without a second OC tree',flush=True)

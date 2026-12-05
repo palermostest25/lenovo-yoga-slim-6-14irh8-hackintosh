@@ -15,6 +15,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Fetch the historical EFI for rollback fixtures
+        run: git fetch --depth=1 origin d2a8978d01fefad50aef33fe1239da01d2a17a4b
       - name: Build pinned redistributable overlay
         run: python3 graphics-preview/build.py
       - name: Fetch checksum-pinned schema validator
