@@ -78,7 +78,8 @@ def copy_plain(source, destination):
         if p.is_dir():
             copy_plain(p, destination / p.name)
         else:
-            shutil.copyfile(p, destination / p.name)
+            with p.open('rb') as source_file, (destination / p.name).open('wb') as dest_file:
+                shutil.copyfileobj(source_file, dest_file)
 
 
 def verify_copy(source, destination):

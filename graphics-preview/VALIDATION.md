@@ -9,3 +9,5 @@ Preview 2 adds five rollback fixture tests: baseline/tamper detection, OC/BOOT r
 Preview 3 adds strict metadata-vs-data regression tests, legacy backup normalization, read-only recovery inspection and an actual macOS FAT image test with quarantine xattrs. Previous CI only used the runner native filesystem, which missed the FAT failure mode.
 
 Preview 4 simplifies the default entry point and confirmation flow, automatically selects only backups matching the current OS, and repairs a recorded interrupted EFI attempt before retrying. New fixtures run an internal-target install with exactly one selection and one yes/no prompt, and ensure backups from other OS installations are not selected. The first FAT CI attempt failed in the test harness because Darwin Python lacks os.setxattr; the fixture now uses the native xattr tool.
+
+The actual FAT fixture reproduced extra AppleDouble sidecars from the old copy2 path. macOS can also attach metadata to newly created files, so the assertion checks all boot-file bytes and permits only positively recognized metadata extras, rather than demanding no metadata files exist. Actual payload corruption still fails.

@@ -70,7 +70,9 @@ class FatCopyTests(unittest.TestCase):
             raw=lambda p:{str(f.relative_to(p)):g.digest(f) for f in p.rglob('*') if f.is_file()}
             print('Actual FAT reproduction: old copy2 creates extra sidecars =',raw(source)!=raw(old),flush=True)
             g.copy_plain(source,fat/'new')
-            self.assertEqual(raw(source),raw(fat/'new'))
+            self.assertEqual(g.tree(source),g.tree(fat/'new'))
+            extras=set(raw(fat/'new'))-set(raw(source))
+            self.assertTrue(all(g.metadata_file(fat/'new'/n) for n in extras))
             g.verify_copy(source,fat/'new')
             (fat/'new/Contents/driver').write_bytes(b'broken')
             with self.assertRaises(ValueError): g.verify_copy(source,fat/'new')

@@ -21,7 +21,7 @@ An external monitor can help if the internal panel is black, but neither externa
 
 Use this new archive. Run **Install-Graphics.command**, select the same EFI, and answer **y**. It restores the recorded interrupted attempt before retrying the installation, without another confirmation. Or run **Revert.command** to return to the original setup and stop there.
 
-The copy implementation now avoids extended-attribute copying to FAT, recognizes Finder metadata separately from boot files, and verifies every new kext before replacing any active kext. Hash checks remain automatic; you do not need to compare hashes yourself. The exact cause on your laptop has not been established from the screenshot. CI exercises a real FAT disk image on macOS.
+The copy implementation now handles macOS metadata on FAT separately from boot files, and verifies every new kext before replacing any active kext. Hash checks remain automatic; you do not need to compare hashes yourself. The exact cause on your laptop has not been established from the screenshot. CI exercises a real FAT disk image on macOS.
 
 ## Details and optional tools
 
