@@ -81,6 +81,7 @@ jobs:
           mkdir validator
           cp /tmp/oc/Utilities/ocvalidate/ocvalidate validator/ocvalidate
           chmod +x validator/ocvalidate
+          python3 -m unittest discover -s tests -p test_oled_install.py -v
           python3 fork087/package.py --source fork087-work --build fork087-work/yoga-build --tests fork087-work/yoga-tests
           (cd dist && shasum -a 256 -c OLED-SHA256SUMS.txt)
       - name: Publish new OLED prerelease

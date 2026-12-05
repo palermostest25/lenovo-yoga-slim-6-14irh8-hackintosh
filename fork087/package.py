@@ -64,6 +64,7 @@ def main():
         shutil.copy2(g.BASE/'graphics.py',install/'graphics.py')
         manifest=json.loads((g.BASE/'manifest.json').read_text());manifest['profile']='yoga-oled';manifest['version']=meta['version']
         (install/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+        shutil.copytree(g.BASE/'licenses',install/'licenses')
         payload=install/'payload';payload.mkdir()
         for name in g.MANAGED:shutil.copytree(efi/'OC/Kexts'/name,payload/name)
         (install/'payload-sha256.json').write_text(json.dumps(g.tree(payload),indent=2)+'\n')

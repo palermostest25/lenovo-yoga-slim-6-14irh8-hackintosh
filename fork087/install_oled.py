@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Install the consolidated OLED overlay; never changes macOS packages or sleep policy."""
 import argparse
+import copy
 import datetime
 import json
 from pathlib import Path
@@ -15,6 +16,8 @@ BASE=Path(__file__).resolve().parent
 SAVED=g.STATE/'oled-switches'
 
 def config(p):
+    p=copy.deepcopy(p)
+    p['NVRAM']['Add'][g.GUID]['boot-args']=' '.join(a for a in p['NVRAM']['Add'][g.GUID]['boot-args'].split() if a not in ('-wex-edp-keep','-wex-edp-blank'))
     aux=any(e['BundlePath']=='AuxDim.kext' for e in p['Kernel']['Add'])
     p=g.transform(p,auxdim=aux)
     a=p['NVRAM']['Add'][g.GUID]['boot-args'].split()
