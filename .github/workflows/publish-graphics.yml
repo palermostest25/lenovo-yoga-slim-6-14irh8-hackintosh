@@ -43,7 +43,7 @@ jobs:
           version=$(python3 -c "import json; print(json.load(open('graphics-preview/manifest.json'))['version'])")
           # Per-run tag: do not replace any release, even when a workflow is rerun.
           tag="v${version}.run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "$tag" dist/Lenovo-Yoga-WhateverXe-Preview.zip dist/compatible-manifest.json dist/SHA256SUMS.txt --target "$GITHUB_SHA" --prerelease --latest=false --title "Official graphics preview ${version}" --notes-file graphics-preview/RELEASE-NOTES.md
+          gh release create "$tag" dist/Lenovo-Yoga-WhateverXe-Preview.zip dist/Restore-Original-Graphics.zip dist/compatible-manifest.json dist/SHA256SUMS.txt --target "$GITHUB_SHA" --prerelease --latest=false --title "Official graphics preview ${version}" --notes-file graphics-preview/RELEASE-NOTES.md
       - name: Detach disposable FAT image
         if: always() && runner.os == 'macOS'
         shell: bash

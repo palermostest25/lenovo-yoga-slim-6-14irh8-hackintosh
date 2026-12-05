@@ -55,8 +55,12 @@ def build():
                     z.write(p, str(p.relative_to(g.BASE)))
         for n in ['Collect-Yoga-Graphics.command', 'list-display-modes.js']:
             z.write(ROOT / 'tools' / n, n)
+    restore = dist / 'Restore-Original-Graphics.zip'
+    with zipfile.ZipFile(restore, 'w', zipfile.ZIP_DEFLATED) as z:
+        for name in ('Revert.command', 'graphics.py', 'manifest.json'):
+            z.write(g.BASE / name, name)
     shutil.copy2(g.BASE / 'manifest.json', dist / 'compatible-manifest.json')
-    (dist / 'SHA256SUMS.txt').write_text(''.join(g.digest(p) + '  ' + p.name + '\n' for p in [output, dist / 'compatible-manifest.json']))
+    (dist / 'SHA256SUMS.txt').write_text(''.join(g.digest(p) + '  ' + p.name + '\n' for p in [output, restore, dist / 'compatible-manifest.json']))
     print(output)
 
 if __name__ == '__main__':

@@ -68,7 +68,7 @@ class RevertTests(unittest.TestCase):
             shutil.copytree(ROOT / 'EFI', session / 'backup-EFI')
             state = dict(phase='package-failed', root_uuid='root', partition_uuid='efi', backup_sha256=g.tree(session / 'backup-EFI'))
             (session / 'state.json').write_text(json.dumps(state))
-            with patch.object(g, 'STATE', t), patch.object(g, 'oscheck'), patch.object(g, 'root_info', return_value={'VolumeUUID':'root'}), patch.object(g, 'discovery', return_value=[dict(DeviceIdentifier='disk9s1', DiskUUID='efi')]), patch('builtins.input', return_value='0'), patch.object(g, 'fetch') as fetch, patch.object(g.subprocess, 'run') as run:
+            with patch.object(g, 'installed_graphics_versions', return_value={}), patch.object(g, 'STATE', t), patch.object(g, 'oscheck'), patch.object(g, 'root_info', return_value={'VolumeUUID':'root'}), patch.object(g, 'discovery', return_value=[dict(DeviceIdentifier='disk9s1', DiskUUID='efi')]), patch('builtins.input', return_value='0'), patch.object(g, 'fetch') as fetch, patch.object(g.subprocess, 'run') as run:
                 g.revert(argparse.Namespace(dry_run=True))
                 fetch.assert_not_called(); run.assert_not_called()
 

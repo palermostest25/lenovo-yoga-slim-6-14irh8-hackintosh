@@ -17,6 +17,9 @@ No typed MAIN/MAIN ROOT/device-confirmation phrases, no initial menu. Internal a
 
 ## Revert
 
+If you installed Graphics 0.4.6 manually, use preview 7 or **Restore-Original-Graphics.zip**: it detects the installed package receipts so the original 0.4.0 package is restored too. Earlier versions could treat a manual install as an EFI-only change.
+
+
 Double-click **Revert.command** and answer **y**. It finds the latest backup for the current macOS installation and its recorded EFI automatically. If the new Graphics package was attempted, it reinstalls the cached original Graphics 0.4.0 and rebuilds AuxKC through that installer; then it restores only the original graphics kexts and config in place. Reboot manually afterward. If the package was never attempted, it only restores EFI. Other EFI vendor folders such as Microsoft are preserved.
 
 An external monitor can help if the internal panel is black, but neither external output nor a usable desktop is guaranteed. Keep independent bootable recovery media and a full backup. Real hardware downgrade/recovery has not been tested. A failed package restore stops before replacing EFI; do not reboot a partially restored stack.

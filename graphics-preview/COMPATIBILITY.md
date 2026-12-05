@@ -37,3 +37,7 @@ Fallback is not built or distributed in this preview: remaining work is a macOS 
 ## Provenance and redistribution
 
 Actual GitHub release asset digests are pinned in manifest.json and checked during build/download. WEX is redistributed under its BSD license; AMFIAnchor includes its license/notices. The codeless injector is copied verbatim from the pinned source. Graphics THIRD_PARTY.md explicitly says its license grants no additional rights in Apple/Intel-derived binaries; therefore no pkg or payload from it is repackaged. Upstream download only. Graphics README documents removal with uninstall.sh, not restoration of a prior package. See README-FIRST for recovery and security consequences.
+
+## Owner test update — 5 December 2026
+
+The owner reports the internal OLED remained black after manually installing Graphics 0.4.6 and rebooting, with the external display usable and accelerated. No loaded-version/receipt/IORegistry report has been collected yet. Treat the official profile as failed for the current owner test; restore the original custom 0.7.0 + Graphics 0.4.0 setup. Manual package installation must be detected from package receipts during revert; workflow-state flags alone are insufficient.

@@ -535,6 +535,19 @@ def reinstall_original_pkg(pkg):
             raise ValueError('Original package receipt verification failed; do not reboot')
 
 
+def installed_graphics_versions():
+    versions = {}
+    for component in ('Common', 'Tahoe'):
+        try:
+            info = pl('/usr/sbin/pkgutil', '--pkg-info-plist', 'org.b00t0x.WhateverXe.' + component)
+            version = info.get('pkg-version')
+            if version:
+                versions[component] = version
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    return versions
+
+
 def revert(args):
     oscheck()
     record = choose_record(args)
@@ -549,7 +562,9 @@ def revert(args):
     baseline_check(backup)
     # Version 1 did not cache the rollback pkg. It can still revert a verified baseline,
     # but must fetch the pinned original before touching anything (network required once).
-    pkg_changed = state.get('package_touched', False) or state['phase'] in (
+    installed_versions = installed_graphics_versions()
+    receipt_changed = any(v != MANIFEST['rollback']['version'] for v in installed_versions.values())
+    pkg_changed = receipt_changed or state.get('package_touched', False) or state['phase'] in (
         'package-failed', 'package-installed-reboot-required', 'reverting-package', 'original-package-restored')
     pkg = STATE / 'downloads/WhateverXe-Graphics-0.4.0.pkg'
     if state.get('rollback') and state['rollback'] != MANIFEST['rollback']:
@@ -581,7 +596,7 @@ def revert(args):
             raise ValueError('Partition changed')
         efi = Path(fresh['MountPoint']) / 'EFI'
         clean_owned_efi_artifacts(efi, state['partition_uuid'])
-        if pkg_changed and state['phase'] != 'original-package-restored':
+        if pkg_changed and (state['phase'] != 'original-package-restored' or receipt_changed):
             state['package_touched'] = True
             state['phase'] = 'reverting-package'
             record.write_text(json.dumps(state, indent=2))
