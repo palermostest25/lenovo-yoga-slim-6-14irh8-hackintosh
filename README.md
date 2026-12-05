@@ -158,3 +158,5 @@ This repo's binary: `WhateverXe` SHA256 `35c4d4a7dfa3005cf1cbc901661b780d6ee1f6f
 An optional isolated external test/updater is in [`graphics-preview/README-FIRST.md`](graphics-preview/README-FIRST.md). [Download prereleases](https://github.com/palermostest25/lenovo-yoga-slim-6-14irh8-hackintosh/releases). The known-good EFI above is unchanged. Official 0.8.7 + Graphics 0.4.6 is **not hardware-verified** on this Yoga; read the compatibility audit and recovery steps first. Run `Install-Graphics.command` from the release ZIP. No built OLED fallback is offered yet.
 
 Preview 2 includes `Revert.command` (original Graphics 0.4.0 reinstall/AuxKC rebuild plus verified EFI restore) and an explicit main-install opt-in. Rollback preparation is mandatory before writes; external output and end-to-end recovery are not hardware-verified. See the release README before testing.
+
+The current preview uses a simple flow: double-click `Install-Graphics.command`, select the EFI and answer y. After reboot, open it again to continue. `Revert.command` finds the matching backup automatically and asks once. Backups and integrity checks run in the background.

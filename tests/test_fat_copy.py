@@ -5,6 +5,7 @@ import json
 import os
 import platform
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -62,8 +63,8 @@ class FatCopyTests(unittest.TestCase):
             source=t/'source'; source.mkdir()
             (source/'Contents').mkdir()
             (source/'Contents/driver').write_bytes(b'boot executable fixture')
-            os.setxattr(source/'Contents/driver','com.apple.quarantine',b'0081;00000000;Fixture;')
-            os.setxattr(source/'Contents','com.apple.quarantine',b'0081;00000000;Fixture;')
+            subprocess.run(['/usr/bin/xattr','-w','com.apple.quarantine','0081;00000000;Fixture;',str(source/'Contents/driver')],check=True)
+            subprocess.run(['/usr/bin/xattr','-w','com.apple.quarantine','0081;00000000;Fixture;',str(source/'Contents')],check=True)
             old=fat/'old-copy2'
             shutil.copytree(source,old)
             raw=lambda p:{str(f.relative_to(p)):g.digest(f) for f in p.rglob('*') if f.is_file()}
@@ -73,3 +74,36 @@ class FatCopyTests(unittest.TestCase):
             g.verify_copy(source,fat/'new')
             (fat/'new/Contents/driver').write_bytes(b'broken')
             with self.assertRaises(ValueError): g.verify_copy(source,fat/'new')
+
+class SimpleInstallTests(unittest.TestCase):
+    def test_main_install_has_one_confirmation_and_saves_backup(self):
+        import argparse, plistlib
+        with tempfile.TemporaryDirectory() as t:
+            t=Path(t); volume=t/'volume'; volume.mkdir()
+            shutil.copytree(ROOT/'EFI',volume/'EFI')
+            p=plistlib.loads((volume/'EFI/OC/config.plist').read_bytes())
+            # Synthetic local fixture, never a real identifier.
+            p['PlatformInfo']['Generic'].update(SystemSerialNumber='FIXTURE',MLB='FIXTURE',SystemUUID='fixture-uuid',ROM=b'fixture')
+            (volume/'EFI/OC/config.plist').write_bytes(plistlib.dumps(p))
+            before=g.tree(volume/'EFI')
+            disk=dict(DeviceIdentifier='disk7s1',DiskUUID='efi',MountPoint=str(volume),YogaDiskModel='Fixture',YogaDiskSize=100,YogaInternal=True)
+            answers=iter(['1','y'])
+            with patch.object(g,'STATE',t/'state'),patch.object(g,'oscheck'),patch.object(g,'root_info',return_value={'VolumeUUID':'root','VolumeName':'Fixture OS'}),patch.object(g,'discovery',return_value=[disk]),patch.object(g,'pl',return_value=disk),patch.object(g,'run',return_value=b'fixture-build'),patch.object(g,'cache_rollback',return_value=t/'original.pkg'),patch('builtins.input',side_effect=lambda prompt:next(answers)) as inputs:
+                g.install_efi(argparse.Namespace(dry_run=False,auxdim=False,ocvalidate=None,allow_internal=False))
+                self.assertEqual(inputs.call_count,2) # one selection + one yes/no, no magic phrases
+            sessions=list((t/'state').glob('migration-*'))
+            self.assertEqual(len(sessions),1)
+            self.assertEqual(g.tree(sessions[0]/'backup-EFI'),before)
+            state=json.loads((sessions[0]/'state.json').read_text())
+            self.assertEqual(state['phase'],'efi-installed-reboot-required')
+            live=plistlib.loads((volume/'EFI/OC/config.plist').read_bytes())
+            self.assertEqual(live['PlatformInfo'],p['PlatformInfo'])
+
+    def test_latest_backup_is_selected_only_for_matching_os(self):
+        with tempfile.TemporaryDirectory() as t:
+            t=Path(t)
+            for name,root in [('migration-old','current'),('migration-other','other')]:
+                d=t/name;d.mkdir();(d/'state.json').write_text(json.dumps(dict(root_uuid=root,partition_uuid='efi',phase='copying')))
+            with patch.object(g,'STATE',t),patch.object(g,'root_info',return_value={'VolumeUUID':'current'}):
+                import argparse
+                self.assertEqual(g.choose_record(argparse.Namespace()).parent.name,'migration-old')

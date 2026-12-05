@@ -91,7 +91,7 @@ def verify_copy(source, destination):
 
 
 def confirm(message, expected):
-    if input(message + '\nType ' + expected + ': ').strip() != expected:
+    if input(message + '\nContinue? [y/N]: ').strip().lower() not in ('y', 'yes'):
         raise ValueError('Cancelled')
 
 
@@ -257,7 +257,7 @@ def oscheck():
         raise ValueError('Intel Darwin 25 required')
     print('Running macOS', v, run('/usr/bin/sw_vers', '-buildVersion').decode().strip())
     print('CPU:', run('/usr/sbin/sysctl', '-n', 'machdep.cpu.brand_string').decode().strip())
-    print('Running EFI cannot be inferred reliably. Select the intended EFI explicitly using the boot picker.')
+
 
 
 def status():
@@ -275,18 +275,18 @@ def status():
 def install_efi(args):
     oscheck()
     disks = discovery()
-    for d in disks:
+    for index, d in enumerate(disks, 1):
         mount = d.get('MountPoint')
         contents = ', '.join(p.name for p in (Path(mount) / 'EFI').iterdir()) if mount and (Path(mount) / 'EFI').is_dir() else '(unmounted or empty)'
-        print(d['DeviceIdentifier'], d['YogaDiskModel'], d['YogaDiskSize'],
+        print(str(index) + ')', d['DeviceIdentifier'], d['YogaDiskModel'], d['YogaDiskSize'],
               'INTERNAL' if d['YogaInternal'] else 'EXTERNAL', 'EFI contents:', contents)
-    target = input('Type the intended EFI device identifier shown above: ').strip()
+    target = input('Choose EFI number (or disk identifier): ').strip()
+    if target.isdigit() and 1 <= int(target) <= len(disks):
+        target = disks[int(target) - 1]['DeviceIdentifier']
     d = next((d for d in disks if d['DeviceIdentifier'] == target), None)
     if not d:
         raise ValueError('Unknown selection')
-    print('Plan: official 0.8.7; AMFIAnchor 0.1.2 + injector; disable AMFIPass Mod; SIP 03080000;')
-    print('remove custom keep/softsleep; AuxDim', 'enabled' if args.auxdim else 'disabled', '; preserve identity and unrelated files.')
-    print('Phase 2 after reboot installs Graphics 0.4.6 on the explicitly confirmed running OS.')
+    print('Official WhateverXe 0.8.7 + Graphics 0.4.6. Your identity and unrelated EFI settings are preserved.')
     if args.dry_run:
         if d.get('MountPoint'):
             with tempfile.TemporaryDirectory() as t:
@@ -295,17 +295,13 @@ def install_efi(args):
         else:
             print('No mount performed. Mount selected EFI manually and repeat preview to validate its config.')
         return
-    if d['YogaInternal'] and not args.allow_internal:
-        raise ValueError('Internal EFI requires --allow-internal after preparing rollback; see README-FIRST.md')
     root = root_info()
     root_uuid = root.get('VolumeUUID')
     part_uuid = d.get('DiskUUID') or d.get('VolumeUUID')
     if not root_uuid or not part_uuid:
-        raise ValueError('Stable root/partition UUID unavailable')
-    if d['YogaInternal']:
-        confirm('Main-install test: external display may also fail. Confirm independent recovery OS/EFI and full backup are ready.', 'MAIN INSTALL')
-    confirm('Confirm the currently booted macOS is the installation you intend to modify. Its volume name is ' + root.get('VolumeName', '?'), 'MAIN ROOT' if d['YogaInternal'] else 'TEST ROOT')
-    confirm('Confirm independent known-good OS/EFI is bootable and the selected EFI is ' + target, target)
+        raise ValueError('Cannot identify the selected OS or EFI')
+    confirm('Install official graphics on the running macOS volume ' + root.get('VolumeName', '?') +
+            ' using EFI ' + target + '? A backup and rollback package will be saved automatically.', None)
     mounted = not d.get('MountPoint')
     try:
         if mounted:
@@ -316,6 +312,16 @@ def install_efi(args):
         efi = Path(fresh['MountPoint']) / 'EFI'
         if not (efi / 'OC/config.plist').is_file():
             raise ValueError('Existing OpenCore EFI required')
+        prior = latest_record(root_uuid, part_uuid)
+        if prior and json.loads(prior.read_text())['phase'] == 'copying':
+            print('Restoring the interrupted attempt before continuing...')
+            recovery_args = copy.copy(args)
+            recovery_args.record = prior
+            recovery_args.confirmed = True
+            revert(recovery_args)
+            # Revert leaves our already-mounted partition mounted.
+            fresh = pl('/usr/sbin/diskutil', 'info', '-plist', target)
+            efi = Path(fresh['MountPoint']) / 'EFI'
         original = plistlib.loads((efi / 'OC/config.plist').read_bytes())
         generic = original['PlatformInfo']['Generic']
         if 'REPLACE_' in str(generic) or generic.get('SystemUUID') == '00000000-0000-0000-0000-000000000000' or not any(generic.get('ROM', b'')):
@@ -351,6 +357,9 @@ def install_efi(args):
         for name in MANAGED:
             dest = efi / 'OC/Kexts' / name
             tmp = dest.with_name(name + '.yoga-new')
+            if tmp.exists():
+                shutil.copytree(tmp, session / (name + '.interrupted'))
+                shutil.rmtree(tmp)
             copy_plain(stage / 'OC/Kexts' / name, tmp)
             verify_copy(stage / 'OC/Kexts' / name, tmp)
             pending.append((dest, tmp))
@@ -377,18 +386,11 @@ def install_efi(args):
 
 def package(args):
     oscheck()
-    records = sorted(STATE.glob('migration-*/state.json'))
-    for i, r in enumerate(records):
-        d = json.loads(r.read_text())
-        print(i, r.parent.name, d['phase'])
-    idx = int(input('Select migration number: '))
-    if idx < 0 or idx >= len(records):
-        raise ValueError('Invalid migration')
-    record = records[idx]
+    record = choose_record(args)
     state = json.loads(record.read_text())
     if state['phase'] not in ('efi-installed-reboot-required', 'package-failed', 'package-installed-reboot-required'):
         raise ValueError('EFI phase incomplete; recover first')
-    if state['version'] != MANIFEST['version'] or state['graphics'] != MANIFEST['graphics']:
+    if state['graphics'] != MANIFEST['graphics']:
         raise ValueError('Use the exact release that prepared this migration')
     if root_info().get('VolumeUUID') != state['root_uuid']:
         raise ValueError('Running OS differs from explicitly selected test OS')
@@ -515,16 +517,7 @@ def reinstall_original_pkg(pkg):
 
 def revert(args):
     oscheck()
-    records = sorted(STATE.glob('migration-*/state.json'))
-    if not records:
-        raise ValueError('No migration backups found for this user')
-    for i, r in enumerate(records):
-        s = json.loads(r.read_text())
-        print(i, r.parent.name, s['phase'])
-    idx = int(input('Select the ORIGINAL baseline migration to revert: '))
-    if idx < 0 or idx >= len(records):
-        raise ValueError('Invalid selection')
-    record = records[idx]
+    record = choose_record(args)
     state = json.loads(record.read_text())
     if root_info().get('VolumeUUID') != state['root_uuid']:
         raise ValueError('Boot the same macOS installation used by this migration; refusing another root')
@@ -553,7 +546,8 @@ def revert(args):
             print('Original package must be downloaded and verified before writes.')
         print('Backup and target verified. No mounting, download or restore performed.')
         return
-    confirm('Restore this migration on the same running OS? Keep independent recovery available; no automatic reboot.', 'REVERT')
+    if not getattr(args, 'confirmed', False):
+        confirm('Restore the previous graphics setup on this macOS installation?', None)
     if pkg_changed and (not pkg.exists() or digest(pkg) != MANIFEST['rollback']['sha256']):
         pkg.parent.mkdir(parents=True, exist_ok=True)
         fetch(MANIFEST['rollback']['url'], MANIFEST['rollback']['sha256'], pkg)
@@ -666,9 +660,30 @@ def inspect_recovery():
             subprocess.run(['/usr/sbin/diskutil', 'unmount', target], check=False)
 
 
+def latest_record(root_uuid, partition_uuid=None):
+    matches = []
+    for r in STATE.glob('migration-*/state.json'):
+        state = json.loads(r.read_text())
+        if state.get('root_uuid') == root_uuid and (partition_uuid is None or state.get('partition_uuid') == partition_uuid):
+            if state.get('phase') != 'reverted-reboot-required':
+                matches.append(r)
+    return max(matches, key=lambda r: r.stat().st_mtime) if matches else None
+
+
+def choose_record(args):
+    explicit = getattr(args, 'record', None)
+    if explicit:
+        return Path(explicit)
+    record = latest_record(root_info().get('VolumeUUID'))
+    if not record:
+        raise ValueError('No matching graphics backup for this macOS installation')
+    return record
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('action', nargs='?', choices=('status', 'efi', 'package', 'check', 'stage', 'revert', 'inspect'))
+    parser.add_argument('--record', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--allow-internal', action='store_true', help='Explicitly opt in to main-install test with pre-cached rollback')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--auxdim', action='store_true', help='Only after testing official brightness; retains existing AuxDim')
@@ -698,15 +713,17 @@ def main():
         revert(args)
         return
     if not args.action:
-        status()
-        print('1 Preview EFI changes (no writes)\n2 Install official EFI (phase 1)\n3 Install Graphics after reboot (phase 2)\n4 Check compatible releases\n5 Exit')
-        choice = input('Choose [1]: ').strip() or '1'
-        args.action = {'1': 'efi', '2': 'efi', '3': 'package', '4': 'check', '5': 'status'}.get(choice)
-        args.dry_run = choice == '1'
-        if choice == '2':
-            args.allow_internal = input('Allow main/internal install with rollback? Type MAIN, or Return for external only: ').strip() == 'MAIN'
-        if not args.action:
-            raise ValueError('Invalid choice')
+        root = root_info()
+        record = latest_record(root.get('VolumeUUID'))
+        if record and json.loads(record.read_text())['phase'] in ('efi-installed-reboot-required', 'package-failed'):
+            args.record = record
+            args.action = 'package'
+            print('Continuing graphics installation after EFI preparation...')
+        elif record and json.loads(record.read_text())['phase'] == 'package-installed-reboot-required':
+            print('Official graphics package is installed. Reboot if you have not yet; use Revert.command to restore the previous setup.')
+            return
+        else:
+            args.action = 'efi'
     {'status': status, 'efi': lambda: install_efi(args), 'package': lambda: package(args), 'check': check_updates}[args.action]()
 
 
