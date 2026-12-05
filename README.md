@@ -25,19 +25,10 @@ The ZIP contains the full OpenCore EFI. The macOS installer and the Graphics pac
 
 - The internal OLED uses the link trained by Lenovo's firmware. The Yoga patch uses the existing 0.8.7 mode switch hook, and the included config sets `-wex-edp-keep`, `-wex-edp-blank` and `-auxdimctl`. Keep OpenCore's `UEFI > Output > Resolution` at `Max`.
 - The EFI includes AMFIAnchor 0.1.2 and its injector for Graphics 0.4.6. Keep the kext and Graphics package paired. The stock 0.8.7 build left this Yoga's OLED black.
-- The patch supports blanking the display while keeping its link and includes fixes for scaled resolutions. Full system sleep and long wake cycles remain unconfirmed on the current build. The existing lid/hibernation workaround is available separately. [Lid watcher](tools/Install-Lid-Hibernate.command)
+- The patch supports blanking the display while keeping its link and includes fixes for scaled resolutions. The owner's Yoga failed to wake from system sleep with this EFI and `hibernatemode 0`.
 - The EFI retains the Yoga USB map and the Intel AX211 Bluetooth setup. Thunderbolt and AirDrop remain unsupported.
 
-If **Sleep** is greyed out in the Apple menu, run `sudo pmset -a disablesleep 0` in Terminal. If you previously installed the lid/hibernation workaround, stop it and prevent it from restarting before changing the setting. The workaround also sets `hibernatemode 25`. Use `hibernatemode 0` if you want to try sleep in RAM.
-
-```sh
-sudo launchctl disable system/local.lid-hibernate
-sudo launchctl bootout system/local.lid-hibernate
-sudo pmset -a disablesleep 0
-sudo pmset -a hibernatemode 0
-```
-
-If `bootout` reports the service is already unloaded, continue with the `pmset` commands.
+Run `sudo pmset -a disablesleep 1` to avoid the failed wake. This greys out **Sleep** in the Apple menu. To blank just the display, run `pmset displaysleepnow`. If you installed the old lid watcher, its automatic hibernate action temporarily re-enables system sleep. Disable the service with `sudo launchctl disable system/local.lid-hibernate` and stop it with `sudo launchctl bootout system/local.lid-hibernate` to prevent that.
 
 ## Future WhateverXe updates
 
