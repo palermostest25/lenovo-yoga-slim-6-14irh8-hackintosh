@@ -1,4 +1,4 @@
-From 25d72c03a2f1f4bb17073ebcca5e3ad791ae1ba5 Mon Sep 17 00:00:00 2001
+From c8d21e68104d6c076ebbb741cd5b9a85aaaddded Mon Sep 17 00:00:00 2001
 From: Denby Daily <denbyadaily@gmail.com>
 Date: Sat, 5 Dec 2026 13:30:11 +0000
 Subject: [PATCH 7/7] Retain the Yoga firmware panel through the single stock
@@ -7,9 +7,9 @@ Subject: [PATCH 7/7] Retain the Yoga firmware panel through the single stock
 ---
  WhateverXe/kern_display13_edp_blank.hpp       | 106 ++++++++++++
  .../kern_display13_framebuffer_power.inc      |   1 +
- WhateverXe/kern_xe.cpp                        | 161 +++++++++++++++++-
+ WhateverXe/kern_xe.cpp                        | 163 +++++++++++++++++-
  WhateverXe/kern_xe.hpp                        |   2 +
- 4 files changed, 267 insertions(+), 3 deletions(-)
+ 4 files changed, 269 insertions(+), 3 deletions(-)
  create mode 100644 WhateverXe/kern_display13_edp_blank.hpp
 
 diff --git a/WhateverXe/kern_display13_edp_blank.hpp b/WhateverXe/kern_display13_edp_blank.hpp
@@ -137,7 +137,7 @@ index 51964a5..a0a49c3 100644
      // without holding its FB mutex across notifications.
      auto busy=callbackXE->adlnOutputWiring.dsi && fb &&
 diff --git a/WhateverXe/kern_xe.cpp b/WhateverXe/kern_xe.cpp
-index 156a159..61ac897 100644
+index 156a159..ca26a9b 100644
 --- a/WhateverXe/kern_xe.cpp
 +++ b/WhateverXe/kern_xe.cpp
 @@ -46,6 +46,7 @@
@@ -158,7 +158,7 @@ index 156a159..61ac897 100644
      // A physical boot panel carries this obligation independently of the
      // firmware link's fastset eligibility. Only a stopped plain-link check
      // consumes it; teardown, unreadable state and native DSC training do not.
-@@ -7329,6 +7333,45 @@ uint32_t XE::wrapDisplay13TCLightUp(void *controller,void *rawFB,void *rawPath,c
+@@ -7329,6 +7333,47 @@ uint32_t XE::wrapDisplay13TCLightUp(void *controller,void *rawFB,void *rawPath,c
      return result.status;
  }
  
@@ -177,13 +177,14 @@ index 156a159..61ac897 100644
 +static bool yogaRetainPanel(const Display13Handoff::Stream &live, unsigned ddi,
 +    unsigned lanes, bool previouslyKept, uint32_t *mode, const void *timing) {
 +    using Display13Handoff::field;
++    const auto encoding = field<uint16_t>(timing, 0x88);
 +    if (ddi >= 2 || lanes != 2 || live.lanes() != 2 ||
 +        live.symbolKHz < 269999 || live.symbolKHz > 270001 ||
 +        ((mode[1] ^ live.func) & (0xff70000eU)) ||
 +        (live.func & 0x00700000U) || (live.pipeMisc & 0xe0U) ||
 +        (live.timings[0] & 0x3fffU) != 1919 || (live.timings[3] & 0x1fffU) != 1199 ||
 +        (mode[4] & 0x3fffU) != 1919 || (mode[7] & 0x1fffU) != 1199 ||
-+        field<uint16_t>(timing, 0x88) != 1 || field<uint16_t>(timing, 0x90))
++        (encoding && encoding != 1) || field<uint16_t>(timing, 0x90))
 +        return false;
 +    const auto bpc = field<uint16_t>(timing, 0x8a);
 +    if (bpc && !(bpc & 2U)) return false;
@@ -193,6 +194,7 @@ index 156a159..61ac897 100644
 +    if (!live.linkM || !live.linkN || !(live.dataM & 0xffffffU) || !live.dataN)
 +        return false;
 +    mode[1] = live.func;
++    mode[3] = (mode[3] & ~0xe0U) | 0x20U; // RGB, 8 bpc MSA depth.
 +    memcpy(mode + 4, live.timings, sizeof(live.timings));
 +    mode[0x38/4] = live.linkM;
 +    mode[0x3c/4] = live.linkN;
@@ -204,7 +206,7 @@ index 156a159..61ac897 100644
  // Only hwSetMode consumes the stream. The donor also calls this comparator
  // from a query path, which must never transfer ownership or change its input.
  bool XE::wrapBootModeCompare(void *ctl,void *fb,void *path,void *params,const void *timing,void *scaler) {
-@@ -7428,6 +7471,23 @@ bool XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *t
+@@ -7428,6 +7473,23 @@ bool XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *t
          return true;
      }
      const bool source=stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,before);
@@ -228,7 +230,7 @@ index 156a159..61ac897 100644
      port->retain();
      IOLockUnlock(c.lock);
      Receiver sink{},confirmed{};
-@@ -7729,7 +7789,26 @@ uint32_t XE::wrapDisplay13ReadAUX(void *port,uint32_t address,void *data,uint32_
+@@ -7729,7 +7791,26 @@ uint32_t XE::wrapDisplay13ReadAUX(void *port,uint32_t address,void *data,uint32_
   IOLockLock(c.lock);const bool ready=display13AUXReady(port,false);IOLockUnlock(c.lock);
   if(!ready)return kIOReturnNotReady;
   const auto r=FunctionCast(wrapDisplay13ReadAUX,callbackXE->orgDisplay13ReadAUX)(port,address,data,length);
@@ -243,7 +245,7 @@ index 156a159..61ac897 100644
 + if (!r && data && panel && callbackXE->yogaPanelKeep()) {
 +  auto bytes=static_cast<uint8_t *>(data);
 +  const auto at=[&](uint32_t reg) -> uint8_t * {
-+   return reg>=address && reg-address<length ? bytes+reg-address : nullptr;
++   return reg>=address && reg-address<length ? bytes+(reg-address) : nullptr;
 +  };
 +  const uint32_t caps[] = {0x001U, 0x2201U};
 +  for (auto reg : caps)
@@ -256,7 +258,7 @@ index 156a159..61ac897 100644
   return r ? r : complete ? 0 : kIOReturnNotReady;
  }
  uint32_t XE::wrapDisplay13WriteAUX(void *port,uint32_t address,void *data,uint32_t length) {
-@@ -8123,7 +8202,10 @@ uint32_t XE::wrapDisplay13DisablePort(void *port) {
+@@ -8123,7 +8204,10 @@ uint32_t XE::wrapDisplay13DisablePort(void *port) {
   if(!display13MainLinkAUX(port,true,true))return kIOReturnNotReady;
   auto &c=display13FBPower;
   IOLockLock(c.lock);
@@ -268,7 +270,7 @@ index 156a159..61ac897 100644
   IOLockUnlock(c.lock);
   const auto result=FunctionCast(wrapDisplay13DisablePort,s->orgDisplay13DisablePort)(port);
   if(!result && s->display13ClockOrderReady && !display13StopTranscoder(port))return kIOReturnNotReady;
-@@ -8755,6 +8837,17 @@ uint32_t XE::wrapAlderLakeNPortDDC(OSObject *port,uint32_t block,uint8_t *data,b
+@@ -8755,6 +8839,17 @@ uint32_t XE::wrapAlderLakeNPortDDC(OSObject *port,uint32_t block,uint8_t *data,b
      uint64_t r[8] {1,block,force,0,0,config ? config[0] : 9};
      auto root=IORegistryEntry::getRegistryRoot();if(selected)root->setProperty("N97FBPortDDCEntry",r,sizeof(r));
      const auto result=FunctionCast(wrapAlderLakeNPortDDC,callbackXE->orgAlderLakeNPortDDC)(port,block,data,force);r[3]=result;
@@ -286,7 +288,7 @@ index 156a159..61ac897 100644
      cachePanelDepth(port,block,data,result);
      if(selected) {
          if(!result && data && (block==1 || block==2)) {
-@@ -9021,6 +9114,7 @@ void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop)
+@@ -9021,6 +9116,7 @@ void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop)
                          c.firmwarePlane=r;
                          if(dp) {
                              c.firmwareLink=port;
@@ -294,7 +296,7 @@ index 156a159..61ac897 100644
                              // Adoption owns the next plain-link DSC check, even
                              // if source/sink state disappears before comparison.
                              if(c.bootPanel && ddi<2) {
-@@ -14696,6 +14790,65 @@ uint32_t XE::wrapDisplay13PanelPower(void *controller,uint32_t state) {
+@@ -14696,6 +14792,65 @@ uint32_t XE::wrapDisplay13PanelPower(void *controller,uint32_t state) {
   return ok?result:uint32_t(kIOReturnNotReady);
  }
  
@@ -360,7 +362,7 @@ index 156a159..61ac897 100644
  // Shared exact-donor panel corrections; physical adapters own admission.
  void XE::processNativePanel(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  			{
-@@ -18966,8 +19119,10 @@ void XE::wrapTGLModeTiming(void *controller,void *fb,void *timing) {
+@@ -18966,8 +19121,10 @@ void XE::wrapTGLModeTiming(void *controller,void *fb,void *timing) {
   auto port=*reinterpret_cast<void **>(path+0x3648);
   const auto ddi=tglPanelDepthPort(port);if(ddi>1)return;
   IOSimpleLockLock(tglAUXLock);
