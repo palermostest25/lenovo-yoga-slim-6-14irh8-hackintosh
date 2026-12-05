@@ -1,0 +1,387 @@
+From 25d72c03a2f1f4bb17073ebcca5e3ad791ae1ba5 Mon Sep 17 00:00:00 2001
+From: Denby Daily <denbyadaily@gmail.com>
+Date: Sat, 5 Dec 2026 13:30:11 +0000
+Subject: [PATCH 7/7] Retain the Yoga firmware panel through the single stock
+ mode comparator
+
+---
+ WhateverXe/kern_display13_edp_blank.hpp       | 106 ++++++++++++
+ .../kern_display13_framebuffer_power.inc      |   1 +
+ WhateverXe/kern_xe.cpp                        | 161 +++++++++++++++++-
+ WhateverXe/kern_xe.hpp                        |   2 +
+ 4 files changed, 267 insertions(+), 3 deletions(-)
+ create mode 100644 WhateverXe/kern_display13_edp_blank.hpp
+
+diff --git a/WhateverXe/kern_display13_edp_blank.hpp b/WhateverXe/kern_display13_edp_blank.hpp
+new file mode 100644
+index 0000000..811d631
+--- /dev/null
++++ b/WhateverXe/kern_display13_edp_blank.hpp
+@@ -0,0 +1,106 @@
++// -wex-edp-blank (only together with -wex-edp-keep): display sleep for the
++// kept firmware eDP link without running the donor's Doze -> Wake transition.
++// That transition stops the link, runs a complete mode set and leaves OLED
++// eDP 1.4 panels (Samsung ATNA family) dark. Instead, keep the pipe,
++// transcoder and link running and only stop scanning out: Doze clears the
++// primary plane and cursor enables (the pipe then emits its black background,
++// an OLED emits no light), Wake restores them.
++// System sleep stays the donor's: Off is entered through prepareToEnterSleep
++// and left through prepareToExitSleep, which own IOGraphics' sleep/wake
++// handshake, and the display hardware comes back reset.
++// First implemented and verified on a Galaxy Book3 Ultra by vikenzo196
++// (fork commit 4c2a262); the same idea as the "backlight only" DPMS of
++// NootedGreen. Plane/cursor registers are latched by the following SURF/BASE write.
++#ifndef kern_display13_edp_blank_hpp
++#define kern_display13_edp_blank_hpp
++#include <stdint.h>
++
++namespace Display13EDPBlank {
++constexpr uint32_t PlaneCtl=0x70180, PlaneSurf=0x7019C; // PLANE_CTL_1_A / PLANE_SURF_1_A
++constexpr uint32_t CurCtl=0x70080, CurBase=0x70084;     // CUR_CTL_A / CUR_BASE_A
++constexpr uint32_t PlaneEnable=0x80000000U;
++constexpr uint32_t CursorMode=0x27; // MCURSOR_MODE_MASK; 0 disables the cursor.
++// The scanout chain a blank keeps running: TRANSCONF_A, the panel DDI's
++// DDI_BUF_CTL and the panel power sequencer's PP_STATUS.
++constexpr uint32_t TransConf=0x70008, PPStatus=0xC7200;
++constexpr uint32_t ddiBufCtl(uint32_t ddi) {return 0x64000+0x100*ddi;}
++// Donor framebuffer power states.
++constexpr uint32_t Off=0, Doze=1, Wake=2;
++
++// Why a blank was released without a register write.
++enum class Reason : uint32_t { None, SystemSleep, NotRunning, NotScannedOut };
++struct State {
++    bool blanked {};
++    uintptr_t fb {};              // The framebuffer whose panel is blanked.
++    uint32_t plane {}, cursor {}; // Values seen when blanking.
++    uint32_t blanks {}, unblanks {}, releases {}, sleepReleases {};
++    Reason lastRelease {};
++};
++enum class Action : uint32_t { Native, Blank, Unblank, Keep, Release };
++struct Decision {
++    Action action;
++    Reason reason;
++};
++
++// The pipe, the panel's DDI and the panel power are on. A reset or unpowered
++// display reads 0 (or all ones): after a system sleep or a hibernation the
++// software state can still describe the adopted boot panel.
++template<class IO> bool running(IO &io,uint32_t ddi,uint32_t (&seen)[3]) {
++    seen[0]=io.read(TransConf);seen[1]=ddi<9 ? io.read(ddiBufCtl(ddi)) : UINT32_MAX;seen[2]=io.read(PPStatus);
++    for(auto value:seen)if(value==UINT32_MAX)return false;
++    return (seen[0]&0xC0000000U)==0xC0000000U && (seen[1]&0x80000000U) && (seen[2]&0x80000000U);
++}
++
++// eligible: the framebuffer's path is the adopted boot panel path, attached,
++// and its latest mode-set decision kept the link (software state).
++// scanout: pipe A still drives the adopted boot panel path (software state).
++// live: the hardware agrees (running above).
++// owner: the framebuffer is the one whose panel is blanked.
++// current: the donor's recorded power state, requested: the new one.
++inline Decision decide(bool eligible,bool scanout,bool live,bool owner,uint32_t current,uint32_t requested,bool blanked) {
++    // Another framebuffer (an external display, an offline connector) never
++    // touches the blanked panel: only the panel's own callback brings it back.
++    if(blanked && !owner)return {Action::Native,Reason::None};
++    // System sleep and its wake are the donor's, and a blank never spans them.
++    if(requested==Off || current==Off)
++        return blanked ? Decision{Action::Release,Reason::SystemSleep} : Decision{Action::Native,Reason::None};
++    if(blanked) {
++        // Nothing left to restore: pipe A no longer scans the panel out, or
++        // the hardware stopped under the software state.
++        if(!scanout)return {Action::Release,Reason::NotScannedOut};
++        if(!live)return {Action::Release,Reason::NotRunning};
++        // The panel's own wake never leaves it dark, kept link or not.
++        if(requested==Wake)return {Action::Unblank,Reason::None};
++        return {eligible && requested<Wake && current<=Wake ? Action::Keep : Action::Native,Reason::None};
++    }
++    if(!eligible || !live || requested>Wake || current>Wake)return {Action::Native,Reason::None};
++    if(requested==Doze)return {Action::Blank,Reason::None};
++    // Already awake: nothing to do. A wake from a native doze stays native.
++    return {current==Wake ? Action::Keep : Action::Native,Reason::None};
++}
++
++template<class IO> void blank(IO &io,State &s) {
++    s.plane=io.read(PlaneCtl);s.cursor=io.read(CurCtl);
++    io.write(CurCtl,s.cursor&~CursorMode);io.write(CurBase,io.read(CurBase));
++    io.write(PlaneCtl,s.plane&~PlaneEnable);io.write(PlaneSurf,io.read(PlaneSurf));
++    s.blanked=true;++s.blanks;
++}
++// Restore only the enables: the donor may legitimately reprogram format,
++// tiling or cursor size while the panel is dark (a later flip or mode set).
++template<class IO> void unblank(IO &io,State &s) {
++    const auto plane=io.read(PlaneCtl);
++    io.write(PlaneCtl,plane|(s.plane&PlaneEnable));io.write(PlaneSurf,io.read(PlaneSurf));
++    const auto cursor=io.read(CurCtl);
++    if(!(cursor&CursorMode) && (s.cursor&CursorMode)) {
++        io.write(CurCtl,(cursor&~CursorMode)|(s.cursor&CursorMode));io.write(CurBase,io.read(CurBase));
++    }
++    s.blanked=false;s.fb=0;++s.unblanks;
++}
++// Drop the blank without writing a register: the donor's own transition
++// follows, and its display disable or mode set reprograms the plane.
++inline void release(State &s,Reason reason) {
++    s.blanked=false;s.fb=0;++s.releases;s.lastRelease=reason;
++    if(reason==Reason::SystemSleep)++s.sleepReleases;
++}
++}
++#endif
+diff --git a/WhateverXe/kern_display13_framebuffer_power.inc b/WhateverXe/kern_display13_framebuffer_power.inc
+index 51964a5..a0a49c3 100644
+--- a/WhateverXe/kern_display13_framebuffer_power.inc
++++ b/WhateverXe/kern_display13_framebuffer_power.inc
+@@ -7,6 +7,7 @@ uint32_t XE::wrapDisplay13SetPowerState(IOService *fb,uint32_t state) {
+     bool notifyWake=false;
+     bool nativePowerOn=false;
+     recordDSIClient(fb,9,state,UINT32_MAX);
++    if (yogaBlankPanel(fb,state)) return kIOReturnSuccess;
+     // Subscribers can re-enter clients. Serialize this transport's callback,
+     // without holding its FB mutex across notifications.
+     auto busy=callbackXE->adlnOutputWiring.dsi && fb &&
+diff --git a/WhateverXe/kern_xe.cpp b/WhateverXe/kern_xe.cpp
+index 156a159..61ac897 100644
+--- a/WhateverXe/kern_xe.cpp
++++ b/WhateverXe/kern_xe.cpp
+@@ -46,6 +46,7 @@
+ #include "kern_alderlake_n_gpu.hpp"
+ #include "kern_display13_fb_memory.hpp"
+ #include "kern_display13_handoff.hpp"
++#include "kern_display13_edp_blank.hpp"
+ #include "kern_tgl_edp_handoff.hpp"
+ 
+ namespace {
+@@ -4840,6 +4841,9 @@ struct Display13FBPowerContext {
+     bool panelFaulted {};
+     bool bootPanel {};
+     OSObject *firmwareLink {}; // Borrowed from the adopted path. Cleared before port stop.
++    // Owned by the Display13 lock and tied to firmwareLink.
++    bool yogaLinkKept {};
++    Display13EDPBlank::State yogaBlank {};
+     // A physical boot panel carries this obligation independently of the
+     // firmware link's fastset eligibility. Only a stopped plain-link check
+     // consumes it; teardown, unreadable state and native DSC training do not.
+@@ -7329,6 +7333,45 @@ uint32_t XE::wrapDisplay13TCLightUp(void *controller,void *rawFB,void *rawPath,c
+     return result.status;
+ }
+ 
++// Enable the Yoga policy only on the physical Raptor Lake A7A0 and only
++// after the original Display13 hwSetMode comparator route is installed.
++bool XE::yogaPanelKeep() const {
++    return xeProfile.identity == 0xA7A08086U && bootModeCaller &&
++        adlnOutputWiring.panel && !adlnOutputWiring.dsi &&
++        checkKernelArgument("-wex-edp-keep");
++}
++
++// The Yoga's GOP runs native 1920x1200 at HBR, two lanes, RGB 8 bpc. The
++// donor can propose a different blanking convention for that same image.
++// Retain the live transport and timing, including M/N, while allowing
++// hwSetMode to apply the requested plane and scaler through its partial path.
++static bool yogaRetainPanel(const Display13Handoff::Stream &live, unsigned ddi,
++    unsigned lanes, bool previouslyKept, uint32_t *mode, const void *timing) {
++    using Display13Handoff::field;
++    if (ddi >= 2 || lanes != 2 || live.lanes() != 2 ||
++        live.symbolKHz < 269999 || live.symbolKHz > 270001 ||
++        ((mode[1] ^ live.func) & (0xff70000eU)) ||
++        (live.func & 0x00700000U) || (live.pipeMisc & 0xe0U) ||
++        (live.timings[0] & 0x3fffU) != 1919 || (live.timings[3] & 0x1fffU) != 1199 ||
++        (mode[4] & 0x3fffU) != 1919 || (mode[7] & 0x1fffU) != 1199 ||
++        field<uint16_t>(timing, 0x88) != 1 || field<uint16_t>(timing, 0x90))
++        return false;
++    const auto bpc = field<uint16_t>(timing, 0x8a);
++    if (bpc && !(bpc & 2U)) return false;
++    if (!previouslyKept && live.source != mode[10] &&
++        (((live.source >> 16) & 0x3fffU) != 1919 || (live.source & 0x1fffU) != 1199))
++        return false;
++    if (!live.linkM || !live.linkN || !(live.dataM & 0xffffffU) || !live.dataN)
++        return false;
++    mode[1] = live.func;
++    memcpy(mode + 4, live.timings, sizeof(live.timings));
++    mode[0x38/4] = live.linkM;
++    mode[0x3c/4] = live.linkN;
++    mode[0x40/4] = live.dataM;
++    mode[0x44/4] = live.dataN;
++    return true;
++}
++
+ // Only hwSetMode consumes the stream. The donor also calls this comparator
+ // from a query path, which must never transfer ownership or change its input.
+ bool XE::wrapBootModeCompare(void *ctl,void *fb,void *path,void *params,const void *timing,void *scaler) {
+@@ -7428,6 +7471,23 @@ bool XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *t
+         return true;
+     }
+     const bool source=stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,before);
++    if (panel && callbackXE->yogaPanelKeep() && source) {
++        uint32_t retained[0xf0/4];
++        memcpy(retained, params, sizeof(retained));
++        const auto lanes = field<uint32_t>(port, 0x124);
++        if (yogaRetainPanel(before, ddi, lanes, c.yogaLinkKept, retained, timing) &&
++            prepareDisplay13RGBMode(ctl, fb, path, retained, timing, true)) {
++            const bool first = !c.yogaLinkKept;
++            c.yogaLinkKept = true;
++            memcpy(params, retained, sizeof(retained));
++            const uint64_t clock = uint64_t(before.symbolKHz) * 1000;
++            memcpy(static_cast<uint8_t *>(fb) + 0x4358, &clock, sizeof(clock));
++            IOLockUnlock(c.lock);
++            if (first) IORegistryEntry::getRegistryRoot()->setProperty("WEXYogaBootLinkKept", true);
++            return false;
++        }
++    }
++    c.yogaLinkKept = false;
+     port->retain();
+     IOLockUnlock(c.lock);
+     Receiver sink{},confirmed{};
+@@ -7729,7 +7789,26 @@ uint32_t XE::wrapDisplay13ReadAUX(void *port,uint32_t address,void *data,uint32_
+  IOLockLock(c.lock);const bool ready=display13AUXReady(port,false);IOLockUnlock(c.lock);
+  if(!ready)return kIOReturnNotReady;
+  const auto r=FunctionCast(wrapDisplay13ReadAUX,callbackXE->orgDisplay13ReadAUX)(port,address,data,length);
+- IOLockLock(c.lock);const bool complete=display13AUXReady(port,false);IOLockUnlock(c.lock);
++ IOLockLock(c.lock);
++ const bool complete=display13AUXReady(port,false);
++ const auto ddi=complete ? Display13FBMemory::field<uint32_t>(port,0x120) : UINT32_MAX;
++ const bool panel=ddi<2 && (callbackXE->adlnOutputWiring.panel&(1U<<ddi));
++ IOLockUnlock(c.lock);
++ // Only edit returned caps. Do not issue another AUX transfer from this
++ // wrapper or alter the sink's live LINK_BW_SET during the native check.
++ if (!r && data && panel && callbackXE->yogaPanelKeep()) {
++  auto bytes=static_cast<uint8_t *>(data);
++  const auto at=[&](uint32_t reg) -> uint8_t * {
++   return reg>=address && reg-address<length ? bytes+reg-address : nullptr;
++  };
++  const uint32_t caps[] = {0x001U, 0x2201U};
++  for (auto reg : caps)
++   if (auto cap=at(reg); cap && *cap>0x0a) *cap=0x0a;
++  for (uint32_t i=0; i<8; ++i) {
++   auto low=at(0x10+2*i), high=at(0x11+2*i);
++   if (low && high && uint32_t(*low|(*high<<8))>13500U) *low=*high=0;
++  }
++ }
+  return r ? r : complete ? 0 : kIOReturnNotReady;
+ }
+ uint32_t XE::wrapDisplay13WriteAUX(void *port,uint32_t address,void *data,uint32_t length) {
+@@ -8123,7 +8202,10 @@ uint32_t XE::wrapDisplay13DisablePort(void *port) {
+  if(!display13MainLinkAUX(port,true,true))return kIOReturnNotReady;
+  auto &c=display13FBPower;
+  IOLockLock(c.lock);
+- if(port==c.firmwareLink)c.firmwareLink=nullptr;
++ if(port==c.firmwareLink) {
++  c.firmwareLink=nullptr;
++  c.yogaLinkKept=false;
++ }
+  IOLockUnlock(c.lock);
+  const auto result=FunctionCast(wrapDisplay13DisablePort,s->orgDisplay13DisablePort)(port);
+  if(!result && s->display13ClockOrderReady && !display13StopTranscoder(port))return kIOReturnNotReady;
+@@ -8755,6 +8837,17 @@ uint32_t XE::wrapAlderLakeNPortDDC(OSObject *port,uint32_t block,uint8_t *data,b
+     uint64_t r[8] {1,block,force,0,0,config ? config[0] : 9};
+     auto root=IORegistryEntry::getRegistryRoot();if(selected)root->setProperty("N97FBPortDDCEntry",r,sizeof(r));
+     const auto result=FunctionCast(wrapAlderLakeNPortDDC,callbackXE->orgAlderLakeNPortDDC)(port,block,data,force);r[3]=result;
++    if (!result && block==1 && selected && config && config[0]<2 && data &&
++        callbackXE->yogaPanelKeep() && (callbackXE->adlnOutputWiring.panel&(1U<<config[0]))) {
++        const uint8_t header[] = {0,255,255,255,255,255,255,0};
++        if (!memcmp(data,header,sizeof(header)) && data[18]==1 && data[19]>=4 &&
++            (data[20]&0x80) && ((data[20]>>4)&7)>2) {
++            data[20]=(data[20]&0x8f)|0x20;
++            uint8_t sum=0;
++            for (unsigned i=0;i<127;++i) sum+=data[i];
++            data[127]=uint8_t(-sum);
++        }
++    }
+     cachePanelDepth(port,block,data,result);
+     if(selected) {
+         if(!result && data && (block==1 || block==2)) {
+@@ -9021,6 +9114,7 @@ void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop)
+                         c.firmwarePlane=r;
+                         if(dp) {
+                             c.firmwareLink=port;
++                            c.yogaLinkKept=false;
+                             // Adoption owns the next plain-link DSC check, even
+                             // if source/sink state disappears before comparison.
+                             if(c.bootPanel && ddi<2) {
+@@ -14696,6 +14790,65 @@ uint32_t XE::wrapDisplay13PanelPower(void *controller,uint32_t state) {
+  return ok?result:uint32_t(kIOReturnNotReady);
+ }
+ 
++bool XE::yogaBlankPanel(IOService *fb, uint32_t state) {
++    namespace Blank = Display13EDPBlank;
++    auto self=callbackXE;
++    auto &c=display13FBPower;
++    if (!self->yogaPanelKeep() || !checkKernelArgument("-wex-edp-blank") ||
++        !c.lock || !fb || !self->ownedDisplay13Framebuffer(fb)) return false;
++
++    IOLockLock(c.lock);
++    auto &blank=c.yogaBlank;
++    const bool owner=blank.blanked && blank.fb==reinterpret_cast<uintptr_t>(fb);
++    const auto current=Display13FBMemory::field<uint32_t>(fb,0x4284);
++    const auto path=Display13FBMemory::singlePath<OSObject *>(fb);
++    const bool scanout=path && path->getMetaClass()->getClassSize()>=0x3730 &&
++        c.bootPanel && c.bridge.bootAdopted && c.bridge.bootPort<2 &&
++        c.bridge.bootPath==reinterpret_cast<uintptr_t>(path) &&
++        c.pipe[0].memoryFramebuffer==fb && !c.pipe[0].destroyingPath &&
++        Display13FBMemory::field<uint32_t>(path,0x3640)==0 &&
++        Display13FBMemory::field<uint32_t>(path,0x3644)==2;
++    const bool eligible=scanout && c.yogaLinkKept && c.firmwareLink &&
++        Display13FBMemory::field<void *>(path,0x3648)==c.firmwareLink;
++    Display13FBBootIO power{c.map};
++    Display13FBSSTIO io{c.map};
++    uint32_t seen[3]{};
++    const bool live=scanout && c.map && !c.bridge.state.suspended &&
++        !c.bridge.state.faulted && power.readable(Blank::PlaneCtl) &&
++        c.bridge.outputHeld(power,c.bridge.bootPort,0) &&
++        Blank::running(io,c.bridge.bootPort,seen);
++    const auto decision=Blank::decide(eligible,scanout,live,owner,current,state,blank.blanked);
++    bool handled=false;
++    switch (decision.action) {
++        case Blank::Action::Blank:
++            if (current!=Blank::Wake || io.read(Blank::PlaneCtl)==UINT32_MAX ||
++                io.read(Blank::PlaneSurf)==UINT32_MAX || io.read(Blank::CurCtl)==UINT32_MAX ||
++                io.read(Blank::CurBase)==UINT32_MAX) break;
++            Blank::blank(io,blank);
++            blank.fb=reinterpret_cast<uintptr_t>(fb);
++            handled=true;
++            break;
++        case Blank::Action::Unblank:
++            Blank::unblank(io,blank);
++            handled=true;
++            break;
++        case Blank::Action::Release:
++            Blank::release(blank,decision.reason);
++            // Let the original system-sleep handshake own the transition.
++            if (decision.reason==Blank::Reason::SystemSleep && live && current==Blank::Doze)
++                *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x4284)=Blank::Wake;
++            break;
++        case Blank::Action::Keep:
++            handled=owner;
++            break;
++        case Blank::Action::Native:
++            break;
++    }
++    if (handled) *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(fb)+0x4284)=state;
++    IOLockUnlock(c.lock);
++    return handled;
++}
++
+ // Shared exact-donor panel corrections; physical adapters own admission.
+ void XE::processNativePanel(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ 			{
+@@ -18966,8 +19119,10 @@ void XE::wrapTGLModeTiming(void *controller,void *fb,void *timing) {
+  auto port=*reinterpret_cast<void **>(path+0x3648);
+  const auto ddi=tglPanelDepthPort(port);if(ddi>1)return;
+  IOSimpleLockLock(tglAUXLock);
+- const auto maximum=tglPanelDepthCache[ddi].port==port ? tglPanelDepthCache[ddi].maximum : 0;
++ auto maximum=tglPanelDepthCache[ddi].port==port ? tglPanelDepthCache[ddi].maximum : 0;
+  IOSimpleLockUnlock(tglAUXLock);
++ if (callbackXE->yogaPanelKeep() && (callbackXE->adlnOutputWiring.panel&(1U<<ddi)) &&
++     (!maximum || maximum>8)) maximum=8;
+  const auto encoding=*reinterpret_cast<uint16_t *>(t+0x88);
+  auto &depth=*reinterpret_cast<uint16_t *>(t+0x8A);
+  const auto before=depth;
+diff --git a/WhateverXe/kern_xe.hpp b/WhateverXe/kern_xe.hpp
+index f37e212..ae3bea0 100644
+--- a/WhateverXe/kern_xe.hpp
++++ b/WhateverXe/kern_xe.hpp
+@@ -264,6 +264,8 @@ private:
+  unsigned display13PreparedDDI {UINT32_MAX};
+  bool prepareDisplay13BootScanout(IOPCIDevice *);
+  mach_vm_address_t orgBootModeCompare {}, bootModeCaller {}, orgBootResourceInit {};
++ bool yogaPanelKeep() const;
++ static bool yogaBlankPanel(IOService *fb,uint32_t state);
+  static bool wrapBootModeCompare(void *,void *,void *,void *,const void *,void *);
+  static bool prepareDisplay13RGBMode(void *,void *,void *,uint32_t *,const void *,bool retained);
+  static bool selectBootMode(void *,void *,void *,void *,const void *,void *);
