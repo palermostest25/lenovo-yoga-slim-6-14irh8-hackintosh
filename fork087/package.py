@@ -74,6 +74,10 @@ def main():
             for f in install.rglob('*'):
                 if f.is_file():z.write(f,str(f.relative_to(install)))
         subprocess.run(['git','archive','--format=zip','-o',str(dist/'WhateverXe-Yoga-OLED-source.zip'),'HEAD'],cwd=a.source,check=True)
+        with zipfile.ZipFile(dist/'Install-Yoga-OLED-0.8.7.zip') as z:
+            for name in ('manifest.json','payload-sha256.json','provenance.json'):
+                json.loads(z.read(name))
+            assert z.getinfo('Install-OLED.command').external_attr >> 16 & 0o111
         files=[dist/n for n in ('Lenovo-Yoga-OLED-0.8.7-Full-EFI.zip','WhateverXe-0.8.7-Yoga-OLED-Kext.zip','WhateverXe-Yoga-OLED-source.zip','Install-Yoga-OLED-0.8.7.zip')]
         for path in files:
             with zipfile.ZipFile(path) as z:assert z.testzip() is None
