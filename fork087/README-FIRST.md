@@ -46,3 +46,7 @@ No Apple driver payload is redistributed. The build uses pinned source/SDK/Lilu,
 The firmware/driver sleep corrections are integrated, but proper system sleep cannot be promised before hardware tests. The installer leaves the lid watcher/hibernation policy untouched. First qualify OLED/display sleep; then temporarily test native system sleep with reversible pmset/lid-watcher changes. The fork author reported dark panels after long sleep, so do not assume that is solved here.
 
 For the next WEX update, ask to update the consolidated Yoga build. The repository contains the complete ordered patch series, pinned upstream/SDK/Lilu commits, expected source tree, CPU tests, donor replay and one-click build/release workflow. A scheduled candidate report already checks new upstream versions. Updating means rebasing patches, reviewing driver compatibility and rebuilding; the installer does not blindly install every upstream release. If a future Graphics package changes, that must be handled explicitly.
+
+## Owner boot result
+
+The owner reports a boot freeze at the Apple logo with Caps Lock unresponsive on this consolidated build. It is not qualified for this Yoga. Recover the previous official 0.8.7 EFI for Graphics 0.4.6 or the original matched 0.7.0/0.4.0 stack before further tests. Do not present the combined build as confirmed working or as a sleep solution.
