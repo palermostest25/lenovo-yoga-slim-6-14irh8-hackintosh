@@ -1,7 +1,7 @@
 From 461abf19e9ef7aad3446b77c47423f03f1e6544e Mon Sep 17 00:00:00 2001
 From: nickk19 <nikko8204@gmail.com>
 Date: Sun, 15 Nov 2026 14:35:20 +0000
-Subject: [PATCH 4/9] Display13: initialize the combo PHYs and display core
+Subject: [PATCH 04/15] Display13: initialize the combo PHYs and display core
  after a power loss
 
 A system sleep powers the display off. The firmware initialized the combo

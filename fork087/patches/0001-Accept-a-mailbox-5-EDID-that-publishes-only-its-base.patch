@@ -1,7 +1,7 @@
 From acc628a44a0c83061bdf784a031e14e4bc89de77 Mon Sep 17 00:00:00 2001
 From: nickk19 <nikko8204@gmail.com>
 Date: Thu, 26 Nov 2026 13:54:31 +0000
-Subject: [PATCH 1/9] Accept a mailbox 5 EDID that publishes only its base
+Subject: [PATCH 01/15] Accept a mailbox 5 EDID that publishes only its base
  block
 
 The mailbox 5 header counts the valid 128-byte EDID blocks. The firmware

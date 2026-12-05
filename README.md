@@ -163,3 +163,5 @@ Preview 2 includes `Revert.command` (original Graphics 0.4.0 reinstall/AuxKC reb
 The current preview uses a simple flow: double-click `Install-Graphics.command`, select the EFI and answer y. After reboot, open it again to continue. `Revert.command` finds the matching backup automatically and asks once. Backups and integrity checks run in the background.
 
 Preview 5 removes duplicate OC trees from EFI and automatically cleans recorded installer leftovers. Rollback saves only the affected graphics files and personalized config on macOS storage, then restores them in place.
+
+The consolidated OLED build and double-click installer are maintained under [`fork087/`](fork087/README-FIRST.md): official 0.8.7 plus the pinned OLED fork and remaining original scaling/watermark fixes, paired with Graphics 0.4.6. The build publishes full EFI, kext-only and installer archives. Sleep improvements require laptop testing.

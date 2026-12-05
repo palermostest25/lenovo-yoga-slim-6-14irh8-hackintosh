@@ -1,7 +1,7 @@
 From 8f9b1cd0622162e6b81a888053de63214fb4e803 Mon Sep 17 00:00:00 2001
 From: nickk19 <nikko8204@gmail.com>
 Date: Thu, 5 Nov 2026 16:27:36 +0000
-Subject: [PATCH 2/9] Display13 eDP: keep the firmware-trained panel link
+Subject: [PATCH 02/15] Display13 eDP: keep the firmware-trained panel link
  (-wex-edp-keep)
 
 The donor answers the first mode set of the boot panel with a complete

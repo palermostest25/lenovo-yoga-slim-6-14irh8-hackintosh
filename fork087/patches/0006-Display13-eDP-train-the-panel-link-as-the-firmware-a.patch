@@ -1,7 +1,7 @@
 From a181ee820d438e409dcd86229f9d6dc0e545eff7 Mon Sep 17 00:00:00 2001
 From: nickk19 <nikko8204@gmail.com>
 Date: Sun, 15 Nov 2026 14:35:21 +0000
-Subject: [PATCH 6/9] Display13 eDP: train the panel link as the firmware and
+Subject: [PATCH 06/15] Display13 eDP: train the panel link as the firmware and
  Linux do
 
 The donor's AppleIntelPort::linkTraining differs from the firmware's GOP

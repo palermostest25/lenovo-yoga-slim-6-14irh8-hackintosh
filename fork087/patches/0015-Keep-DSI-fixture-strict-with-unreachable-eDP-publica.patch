@@ -1,0 +1,33 @@
+From 4b3b93cec632484d5aa324ab4abf85dca207b556 Mon Sep 17 00:00:00 2001
+From: Denby Daily <denbyadaily@gmail.com>
+Date: Sat, 5 Dec 2026 09:56:17 +0000
+Subject: [PATCH 15/15] Keep DSI fixture strict with unreachable eDP
+ publication stubs
+
+---
+ tests/dsi_boot_adapter.py | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/tests/dsi_boot_adapter.py b/tests/dsi_boot_adapter.py
+index 49803a8..68e77bc 100644
+--- a/tests/dsi_boot_adapter.py
++++ b/tests/dsi_boot_adapter.py
+@@ -19,6 +19,7 @@ fixture=(root/'tests/dsi_profile.cpp').read_text()
+ fixture=fixture[fixture.index('using Bytes='):fixture.index('Profile parse(')]
+ code=r'''
+ #include "kern_dsi_boot.hpp"
++#include "kern_display13_edp_link.hpp"
+ #include "kern_display13_boot.hpp"
+ #include <cassert>
+ #include <cstdio>
+@@ -62,7 +63,10 @@ constexpr unsigned kIOMapInhibitCache=1;
+ void IODelay(unsigned){assert(false && "preserved DSI handoff must not poll or reinitialize");}
+ #define SYSLOG(...)
+ #define OSDynamicCast(T,p) dynamic_cast<T*>(p)
++Display13EDPLink::Firmware display13EDPFirmware;
++void display13EDPFirmwarePublish(bool){assert(false && "DSI must not enter eDP publication");}
+ struct XE {
++ static bool display13EDPKeepActive(){assert(false && "DSI must not enter eDP keep");return false;}
+  OSData *dsiFirmware=nullptr;Profile dsiProfile;Boot dsiBoot;bool display13BootReady=true;uint32_t dsi60HzClockKHz=0;
+  XELPMemory::Layout xelpMemory;Display13OutputWiring adlnOutputWiring;
+  bool xelpDisplay13Device(IOPCIDevice *){return deviceOK;}

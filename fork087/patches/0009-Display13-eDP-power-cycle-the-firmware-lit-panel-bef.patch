@@ -1,8 +1,8 @@
 From 858bf4798f0e03093a856e0ad5cb04bb19d734c8 Mon Sep 17 00:00:00 2001
 From: nickk19 <nikko8204@gmail.com>
 Date: Sun, 15 Nov 2026 14:35:21 +0000
-Subject: [PATCH 9/9] Display13 eDP: power cycle the firmware-lit panel before
- its first training
+Subject: [PATCH 09/15] Display13 eDP: power cycle the firmware-lit panel
+ before its first training
 
 Without -wex-edp-keep the IdeaPad Slim 5 14IAH8's Samsung ATNA40CT01 OLED
 stayed black at boot: the donor's mode set trained the link (clock

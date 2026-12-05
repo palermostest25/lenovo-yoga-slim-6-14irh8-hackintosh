@@ -1,7 +1,7 @@
 From 989b756d0f0d7a0198754dc3dfc22631573e67de Mon Sep 17 00:00:00 2001
 From: nickk19 <nikko8204@gmail.com>
 Date: Sun, 15 Nov 2026 14:35:21 +0000
-Subject: [PATCH 8/9] Display13 eDP: keep the firmware's own link rate and
+Subject: [PATCH 08/15] Display13 eDP: keep the firmware's own link rate and
  depth (-wex-edp-keep)
 
 -wex-edp-keep showed the donor the panel capped at HBR and 8 bpc, the

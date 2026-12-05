@@ -1,7 +1,7 @@
 From 86e18ef23530d904a108726d29e610a60ea9112f Mon Sep 17 00:00:00 2001
 From: nickk19 <nikko8204@gmail.com>
 Date: Sun, 15 Nov 2026 14:35:20 +0000
-Subject: [PATCH 5/9] Display13 eDP: leave system sleep to the donor under
+Subject: [PATCH 05/15] Display13 eDP: leave system sleep to the donor under
  -wex-edp-blank
 
 -wex-edp-blank also blanked Off, the state the donor enters through

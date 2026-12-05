@@ -38,7 +38,7 @@ jobs:
           git -C fork087-work config user.email 'build@localhost'
           git -C fork087-work am "$GITHUB_WORKSPACE"/fork087/patches/*.patch
           actual=$(git -C fork087-work rev-parse 'HEAD^{tree}')
-          test "$actual" = 1e9723c31de47a5174c97250edeb6fbdc938bad2
+          test "$actual" = d24632fb6a4c2e7de7660e78fdc548c343606859
           mkdir -p fork087-work/Lilu.kext/Contents/Resources
           ln -s "$GITHUB_WORKSPACE/fork087-work/dependencies/Lilu/Lilu/Headers" fork087-work/Lilu.kext/Contents/Resources/Headers
           ln -s "$GITHUB_WORKSPACE/fork087-work/dependencies/Lilu/Lilu/Library" fork087-work/Lilu.kext/Contents/Resources/Library
@@ -49,7 +49,24 @@ jobs:
           python3 -c "import hashlib; assert hashlib.sha256(open('/tmp/TahoeFramebuffer','rb').read()).hexdigest() == '115a4616e862228a8c82df6e52ba41ac02b9750f116352ff3575aadcc950888e'"
       - name: Run CPU suite and exact-donor hook replay
         working-directory: fork087-work
-        run: python3 tools/test.py --donor /tmp/TahoeFramebuffer --require display13_edp_keep_route --output yoga-tests --jobs 4
+        shell: bash
+        run: |
+          set +e
+          python3 tools/test.py --output yoga-tests --jobs 4
+          result=$?
+          if [ "$result" -ne 0 ]; then
+            python3 - <<'PYLOG'
+          import json,pathlib
+          d=pathlib.Path('yoga-tests')
+          for n in json.loads((d/'results.json').read_text())['summary']['failed']:
+              print('FAILED '+n,flush=True);print((d/n/'test.log').read_text())
+          PYLOG
+            exit "$result"
+          fi
+          python3 tools/test.py --donor /tmp/TahoeFramebuffer --only display13_edp_keep_route_native --require display13_edp_keep_route_native --output yoga-donor-tests
+          result=$?
+          if [ "$result" -ne 0 ]; then cat yoga-donor-tests/display13_edp_keep_route_native/test.log; fi
+          exit "$result"
       - name: Build RELEASE
         working-directory: fork087-work
         run: python3 tools/build.py --release --output yoga-build
@@ -72,4 +89,4 @@ jobs:
         shell: bash
         run: |
           tag="v0.8.7-yoga-oled.run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "$tag" dist/Lenovo-Yoga-OLED-0.8.7-Full-EFI.zip dist/WhateverXe-0.8.7-Yoga-OLED-Kext.zip dist/WhateverXe-Yoga-OLED-source.zip dist/OLED-SHA256SUMS.txt --target "$GITHUB_SHA" --prerelease --latest=false --title 'OLED fork fixes on 0.8.7 — complete EFI for Graphics 0.4.6' --notes-file fork087/README-FIRST.md
+          gh release create "$tag" dist/Lenovo-Yoga-OLED-0.8.7-Full-EFI.zip dist/WhateverXe-0.8.7-Yoga-OLED-Kext.zip dist/WhateverXe-Yoga-OLED-source.zip dist/Install-Yoga-OLED-0.8.7.zip dist/OLED-SHA256SUMS.txt --target "$GITHUB_SHA" --prerelease --latest=false --title 'OLED fork fixes on 0.8.7 — complete EFI for Graphics 0.4.6' --notes-file fork087/README-FIRST.md

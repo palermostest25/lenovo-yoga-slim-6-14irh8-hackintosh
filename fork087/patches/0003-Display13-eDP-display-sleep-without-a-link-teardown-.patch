@@ -1,7 +1,7 @@
 From 4799170f74eecbc990ad3035cff0c08ebb43d716 Mon Sep 17 00:00:00 2001
 From: nickk19 <nikko8204@gmail.com>
 Date: Sun, 8 Nov 2026 21:23:03 +0000
-Subject: [PATCH 3/9] Display13 eDP: display sleep without a link teardown
+Subject: [PATCH 03/15] Display13 eDP: display sleep without a link teardown
  (-wex-edp-blank)
 
 With -wex-edp-keep the donor's Doze -> Wake transition still stops the

@@ -1,8 +1,8 @@
 From 970048f222078e594410ab735ff2b6fe45d1c52f Mon Sep 17 00:00:00 2001
 From: nickk19 <nikko8204@gmail.com>
 Date: Sun, 15 Nov 2026 14:35:21 +0000
-Subject: [PATCH 7/9] Display13 eDP: keep brightness over AUX on across a power
- loss
+Subject: [PATCH 07/15] Display13 eDP: keep brightness over AUX on across a
+ power loss
 
 The Intel TCON brightness interface (DPCD 0x340-0x35F) is offered to a
 source that wrote Intel's OUI (00 aa 01) to SOURCE_OUI. The firmware
