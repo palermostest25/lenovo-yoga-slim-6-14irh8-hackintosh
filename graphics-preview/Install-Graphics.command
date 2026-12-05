@@ -1,5 +1,5 @@
 #!/bin/bash
-set -euo pipefail
+set -uo pipefail
 cd -- "$(dirname -- "$0")"
 if ! command -v python3 >/dev/null; then
   echo 'Python 3.9+ is required (python.org or Xcode command line tools). Install it, then run again.'

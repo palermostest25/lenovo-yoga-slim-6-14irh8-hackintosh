@@ -4,7 +4,13 @@ This is an **unverified hardware preview**, expected on this Yoga's Intel i7-137
 
 Included: unmodified official WhateverXe 0.8.7 RELEASE, AMFIAnchor 0.1.2 RELEASE, pinned codeless injector, installer/updater, diagnostics, source compatibility audit, manifest and hashes. **No Apple graphics binaries, full EFI, or built OLED fallback.** Graphics 0.4.6 is fetched directly from upstream and checksum-verified at phase 2. Its pkg is unsigned/not notarized; payload signing relies on the installed anchor. Python 3.9+ is required (python.org or Xcode command line tools).
 
-## Main installation and double-click revert (preview 2)
+## Recovering a preview-2 copy-verification failure
+
+Do not reboot or run package phase 2 after a copy error. Preview 3 adds **Inspect-Recovery.command**: double-click it and select the failed migration (newest first). If the recorded EFI is unmounted, it offers to mount only that UUID-matched partition read-only after you type INSPECT; it unmounts it afterward. It performs no downloads or file writes. It verifies the saved backup and compares live EFI file contents, excluding only staging directories and recognized Finder metadata. PASS means original boot file contents match backup and no package attempt is recorded. STOP means it cannot certify the original stack; run the **new Revert.command** for that original migration, then inspect again. Do not run the old installer again over leftover staging files.
+
+The likely failure mechanism is copy2 transferring macOS xattrs to FAT as AppleDouble `._` sidecars. Preview 3 uses data-only copies and excludes only recognized metadata from inventory comparisons, still checking every boot-data hash and rejecting symlinks. All managed kexts and config are now staged and verified on EFI before any active path is replaced; old kext directories are retained. Errors remain visible in Terminal. Actual macOS FAT disk-image regression tests run in CI; this does not prove the cause of every laptop copy failure.
+
+## Main installation and double-click revert (preview 2+)
 
 You may deliberately test your main installation: boot it, run Install-Graphics.command, menu 2, type **MAIN** when asked, then select its EFI and confirm **MAIN INSTALL**. CLI equivalent: `./Install-Graphics.command efi --allow-internal`. Preview remains menu 1. Before writing the EFI this version requires your known custom 0.7.0 binary and AMFIPass Mod (exact hashes), installed Graphics 0.4.0 receipts, saves the full EFI, and downloads/checksums the original Graphics 0.4.0 pkg into your private local rollback cache. No Apple pkg is bundled or published. Nonbaseline/repeated official migrations are refused; revert to baseline before repeating this preview or changing its AuxDim choice.
 

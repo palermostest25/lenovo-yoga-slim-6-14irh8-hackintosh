@@ -24,6 +24,18 @@ jobs:
           python3 -c "import hashlib; assert hashlib.sha256(open('/tmp/oc.zip','rb').read()).hexdigest() == '2011e8b7216ecb2645d97ea710df965947edd406846e92050b9bc4190be6d27b'"
           unzip -q /tmp/oc.zip 'Utilities/ocvalidate/*' -d /tmp/oc
           chmod +x /tmp/oc/Utilities/ocvalidate/ocvalidate*
+      - name: Attach disposable FAT image for filesystem regression test
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          hdiutil create -size 256m -fs 'MS-DOS FAT32' -volname YogaFAT /tmp/yoga-fat.dmg
+          hdiutil attach -nobrowse -plist /tmp/yoga-fat.dmg > /tmp/yoga-fat.plist
+          python3 - <<'PYCODE'
+          import plistlib, os
+          d=plistlib.load(open('/tmp/yoga-fat.plist','rb'))
+          mount=next(e['mount-point'] for e in d['system-entities'] if 'mount-point' in e)
+          with open(os.environ['GITHUB_ENV'],'a') as f: f.write('FAT_TEST_MOUNT='+mount+'\n')
+          PYCODE
       - name: Validate original and transformed EFI, fixtures, and archive
         shell: bash
         run: |
@@ -34,7 +46,13 @@ jobs:
           python3 -m py_compile graphics-preview/*.py tests/*.py
           bash -n graphics-preview/Install-Graphics.command
           bash -n graphics-preview/Revert.command
+          bash -n graphics-preview/Inspect-Recovery.command
           python3 graphics-preview/graphics.py stage --source EFI --output /tmp/preview-EFI --ocvalidate "$validator"
           git diff --exit-code -- EFI tools whateverxe
           cd dist
           shasum -a 256 -c SHA256SUMS.txt
+      - name: Detach disposable FAT image
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          if [ -n "${FAT_TEST_MOUNT:-}" ]; then hdiutil detach "$FAT_TEST_MOUNT"; fi

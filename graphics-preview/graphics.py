@@ -40,11 +40,54 @@ def digest(path):
     return h.hexdigest()
 
 
+def metadata_file(path):
+    # Finder metadata is not OpenCore input. Do not ignore arbitrary ._* files.
+    if path.name == '.DS_Store':
+        return True
+    if path.name.startswith('._') and path.is_file():
+        with path.open('rb') as f:
+            return f.read(4) == bytes.fromhex('00051607')
+    return False
+
+
 def tree(path):
     path = Path(path)
+    if not path.is_dir():
+        raise ValueError('Expected directory missing: ' + path.name)
     if path.is_symlink() or any(p.is_symlink() for p in path.rglob('*')):
         raise ValueError('Symlinks are not allowed in an EFI or payload')
-    return {str(p.relative_to(path)): digest(p) for p in sorted(path.rglob('*')) if p.is_file()}
+    return {str(p.relative_to(path)): digest(p) for p in sorted(path.rglob('*'))
+            if p.is_file() and not metadata_file(p)}
+
+
+def saved_tree(path, expected):
+    # Older releases recorded Finder sidecars. Only normalize ones still verifiably metadata.
+    return {k: v for k, v in expected.items() if not metadata_file(path / k)}
+
+
+def copy_plain(source, destination):
+    # copy2/copystat transfers quarantine/resource xattrs to FAT as AppleDouble files.
+    # EFI needs data streams only; never transfer those xattrs, including directory attrs.
+    tree(source)
+    if destination.exists():
+        raise ValueError('Copy destination already exists: ' + destination.name)
+    destination.mkdir()
+    for p in sorted(source.iterdir()):
+        if metadata_file(p):
+            continue
+        if p.is_dir():
+            copy_plain(p, destination / p.name)
+        else:
+            shutil.copyfile(p, destination / p.name)
+
+
+def verify_copy(source, destination):
+    wanted, actual = tree(source), tree(destination)
+    if actual != wanted:
+        missing = len(wanted.keys() - actual.keys())
+        extra = len(actual.keys() - wanted.keys())
+        changed = sum(actual[k] != wanted[k] for k in actual.keys() & wanted.keys())
+        raise ValueError(f'Copy verification failed: missing={missing}, extra={extra}, changed={changed}. No integrity check was bypassed.')
 
 
 def confirm(message, expected):
@@ -302,25 +345,26 @@ def install_efi(args):
         # FAT is not atomic: retain independent boot media and this complete verified backup.
         state['phase'] = 'copying'
         record.write_text(json.dumps(state, indent=2))
+        # Prepare and verify ALL managed directories + config before changing any active path.
+        # Do not remove old copies: FAT multi-directory commits can still be interrupted.
+        pending = []
         for name in MANAGED:
             dest = efi / 'OC/Kexts' / name
             tmp = dest.with_name(name + '.yoga-new')
-            if tmp.exists():
-                raise ValueError('Interrupted copy found; recover before retrying')
-            shutil.copytree(stage / 'OC/Kexts' / name, tmp)
-            if tree(tmp) != tree(stage / 'OC/Kexts' / name):
-                raise ValueError('Copy verification failed')
-            if dest.exists():
-                shutil.rmtree(dest)
-            tmp.rename(dest)
+            copy_plain(stage / 'OC/Kexts' / name, tmp)
+            verify_copy(stage / 'OC/Kexts' / name, tmp)
+            pending.append((dest, tmp))
         config_tmp = efi / 'OC/config.yoga-new'
-        shutil.copy2(stage / 'OC/config.plist', config_tmp)
+        shutil.copyfile(stage / 'OC/config.plist', config_tmp)
         if digest(config_tmp) != digest(stage / 'OC/config.plist'):
-            raise ValueError('Config copy verification failed')
+            raise ValueError('Config copy verification failed; no active paths changed')
+        for dest, tmp in pending:
+            if dest.exists():
+                dest.rename(dest.with_name(dest.name + '.yoga-old-' + session.name))
+            tmp.rename(dest)
         config_tmp.replace(efi / 'OC/config.plist')
         for name in MANAGED:
-            if tree(efi / 'OC/Kexts' / name) != tree(stage / 'OC/Kexts' / name):
-                raise ValueError('Installed kext verification failed')
+            verify_copy(stage / 'OC/Kexts' / name, efi / 'OC/Kexts' / name)
         validate(efi, args.ocvalidate)
         state['phase'] = 'efi-installed-reboot-required'
         record.write_text(json.dumps(state, indent=2))
@@ -433,7 +477,7 @@ def cache_rollback(efi):
 
 
 def restore_stage(current, backup, output, expected):
-    if not expected or tree(backup) != expected:
+    if not expected or tree(backup) != saved_tree(backup, expected):
         raise ValueError('Original complete EFI backup is missing or corrupt')
     baseline_check(backup)
     if output.exists() or current.resolve() in output.resolve().parents:
@@ -487,7 +531,7 @@ def revert(args):
     if state.get('os_build') and state['os_build'] != run('/usr/bin/sw_vers', '-buildVersion').decode().strip():
         raise ValueError('macOS build changed; automatic package downgrade needs separate review')
     backup = record.parent / 'backup-EFI'
-    if not state.get('backup_sha256') or tree(backup) != state['backup_sha256']:
+    if not state.get('backup_sha256') or tree(backup) != saved_tree(backup, state['backup_sha256']):
         raise ValueError('Missing/corrupt original EFI backup')
     baseline_check(backup)
     # Version 1 did not cache the rollback pkg. It can still revert a verified baseline,
@@ -546,9 +590,8 @@ def revert(args):
             displaced = efi / (name + '.yoga-revert-old-' + work.name)
             if pending.exists() or displaced.exists():
                 raise ValueError('Interrupted EFI restore detected; inspect before retry')
-            shutil.copytree(stage / name, pending)
-            if tree(pending) != tree(stage / name):
-                raise ValueError('Restore copy hash mismatch')
+            copy_plain(stage / name, pending)
+            verify_copy(stage / name, pending)
             if (efi / name).exists():
                 (efi / name).rename(displaced)
             pending.rename(efi / name)
@@ -564,9 +607,68 @@ def revert(args):
             subprocess.run(['/usr/sbin/diskutil', 'unmount', target], check=False)
 
 
+def inspect_recovery():
+    """Read active boot files, never install, unmount, restore or edit them."""
+    records = sorted(STATE.glob('migration-*/state.json'), key=lambda r: r.stat().st_mtime, reverse=True)
+    if not records:
+        raise ValueError('No recorded migrations for this user')
+    for i, r in enumerate(records):
+        state = json.loads(r.read_text())
+        stamp = datetime.datetime.fromtimestamp(r.stat().st_mtime).isoformat(timespec='seconds')
+        print(i, stamp, r.parent.name, state['phase'])
+    idx = int(input('Select the failed migration to inspect (newest is 0): '))
+    if idx < 0 or idx >= len(records):
+        raise ValueError('Invalid selection')
+    record = records[idx]
+    state = json.loads(record.read_text())
+    backup = record.parent / 'backup-EFI'
+    if tree(backup) != saved_tree(backup, state['backup_sha256']):
+        raise ValueError('Backup verification failed; do not reboot')
+    matches = [d for d in discovery() if (d.get('DiskUUID') or d.get('VolumeUUID')) == state['partition_uuid']]
+    if len(matches) != 1:
+        raise ValueError('Original EFI partition not uniquely found')
+    d = matches[0]
+    mounted = not d.get('MountPoint')
+    target = d['DeviceIdentifier'] if mounted else d.get('DeviceIdentifier')
+    if mounted:
+        print('Recorded EFI partition:', target, '(UUID matched to saved migration).')
+        confirm('Mount only this partition READ-ONLY to inspect it? No files will be changed.', 'INSPECT')
+        subprocess.run(['sudo', '/usr/sbin/diskutil', 'mount', 'readOnly', target], check=True)
+    try:
+        if mounted:
+            d = pl('/usr/sbin/diskutil', 'info', '-plist', target)
+            if (d.get('DiskUUID') or d.get('VolumeUUID')) != state['partition_uuid']:
+                raise ValueError('Partition changed')
+        efi = Path(d['MountPoint']) / 'EFI'
+        actual, wanted = tree(efi), tree(backup)
+        # These are staging/retained directories never referenced by the original config.
+        def staging(name):
+            return any(part.endswith('.yoga-new') or '.yoga-old-migration-' in part or
+                       '.yoga-revert-old-revert-' in part or part.endswith('.yoga-revert-new')
+                       for part in Path(name).parts) or name == 'OC/config.yoga-new'
+        data = {k: v for k, v in actual.items() if not staging(k)}
+        missing = wanted.keys() - data.keys()
+        changed = {k for k in wanted.keys() & data.keys() if wanted[k] != data[k]}
+        extra = data.keys() - wanted.keys()
+        package_touched = state.get('package_touched', False) or state['phase'] in (
+            'package-failed', 'package-installed-reboot-required', 'reverting-package', 'original-package-restored')
+        print('Backup hashes verified. Phase:', state['phase'])
+        print('Package attempt recorded:', package_touched)
+        print('Original EFI comparison: missing=', len(missing), 'changed=', len(changed), 'extra=', len(extra))
+        if not missing and not changed and not extra and not package_touched:
+            print('PASS: original EFI file contents match the verified backup; only staging/Finder metadata may differ.')
+            print('The failed attempt did not change the verified boot file contents. Original hardware behavior is not retested here.')
+        else:
+            print('STOP: cannot certify the original stack unchanged. Do not reboot or run phase 2.')
+            print('Run the NEW Revert.command for the original migration, then re-run this check; use independent recovery if restore fails.')
+    finally:
+        if mounted:
+            subprocess.run(['/usr/sbin/diskutil', 'unmount', target], check=False)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', nargs='?', choices=('status', 'efi', 'package', 'check', 'stage', 'revert'))
+    parser.add_argument('action', nargs='?', choices=('status', 'efi', 'package', 'check', 'stage', 'revert', 'inspect'))
     parser.add_argument('--allow-internal', action='store_true', help='Explicitly opt in to main-install test with pre-cached rollback')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--auxdim', action='store_true', help='Only after testing official brightness; retains existing AuxDim')
@@ -589,6 +691,9 @@ def main():
         return
     if platform.system() != 'Darwin':
         raise ValueError('Disk/package actions require macOS; use stage for offline validation')
+    if args.action == 'inspect':
+        inspect_recovery()
+        return
     if args.action == 'revert':
         revert(args)
         return

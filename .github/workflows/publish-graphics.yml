@@ -11,6 +11,18 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Attach disposable FAT image for filesystem regression test
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          hdiutil create -size 256m -fs 'MS-DOS FAT32' -volname YogaFAT /tmp/yoga-fat.dmg
+          hdiutil attach -nobrowse -plist /tmp/yoga-fat.dmg > /tmp/yoga-fat.plist
+          python3 - <<'PYCODE'
+          import plistlib, os
+          d=plistlib.load(open('/tmp/yoga-fat.plist','rb'))
+          mount=next(e['mount-point'] for e in d['system-entities'] if 'mount-point' in e)
+          with open(os.environ['GITHUB_ENV'],'a') as f: f.write('FAT_TEST_MOUNT='+mount+'\n')
+          PYCODE
       - name: Build, validate and publish unique prerelease
         env:
           GH_TOKEN: ${{ github.token }}
@@ -26,8 +38,14 @@ jobs:
           OCVALIDATE=/tmp/oc/Utilities/ocvalidate/ocvalidate python3 -m unittest discover -s tests -v
           bash -n graphics-preview/Install-Graphics.command
           bash -n graphics-preview/Revert.command
+          bash -n graphics-preview/Inspect-Recovery.command
           (cd dist && shasum -a 256 -c SHA256SUMS.txt)
           version=$(python3 -c "import json; print(json.load(open('graphics-preview/manifest.json'))['version'])")
           # Per-run tag: do not replace any release, even when a workflow is rerun.
           tag="v${version}.run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           gh release create "$tag" dist/Lenovo-Yoga-WhateverXe-Preview.zip dist/compatible-manifest.json dist/SHA256SUMS.txt --target "$GITHUB_SHA" --prerelease --latest=false --title "Official graphics preview ${version}" --notes-file graphics-preview/RELEASE-NOTES.md
+      - name: Detach disposable FAT image
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          if [ -n "${FAT_TEST_MOUNT:-}" ]; then hdiutil detach "$FAT_TEST_MOUNT"; fi
